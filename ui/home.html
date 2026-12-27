@@ -37,6 +37,15 @@
       linear-gradient(90deg, rgba(255,255,255,0.035) 1px, transparent 1px);
     background-size: 46px 46px;
   }
+  .bg-photo {
+    position: fixed; inset: 0; z-index: 0; pointer-events: none;
+    background-position: center; background-size: cover; background-repeat: no-repeat;
+  }
+  .bg-photo::after {
+    content: ""; position: absolute; inset: 0;
+    background: rgba(0,0,0,var(--background-overlay-opacity, 0.42));
+  }
+  body.has-custom-background .bg-grid { display: none; }
   .bg-aura {
     position: fixed; inset: 0; z-index: 0; pointer-events: none;
     background:
@@ -66,6 +75,7 @@
     clip-path: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
     display: flex; align-items: center; justify-content: center;
   }
+  .brand-emblem img.custom-logo { width: 100%; height: 100%; padding: 6px; object-fit: contain; }
   .brand-title {
     font-size: 38px; font-weight: 800; letter-spacing: 5px; line-height: 1;
     text-shadow: 0 0 22px var(--glow);
@@ -370,6 +380,7 @@
 </head>
 <body>
   <canvas id="particle-canvas" aria-hidden="true"></canvas>
+  <div class="bg-photo" id="custom-background" aria-hidden="true"></div>
   <div class="bg-grid"></div>
   <div class="bg-aura"></div>
   <div class="scanline"></div>
@@ -526,6 +537,103 @@
     violet:  { accent: '#b042ff', accent2: '#d593ff', glow: 'rgba(176,66,255,0.45)', aura1: 'rgba(176,66,255,0.22)', aura2: 'rgba(176,66,255,0.14)', border: 'rgba(176,66,255,0.55)', name: 'HYPER VIOLET' },
     lime:    { accent: '#39ff14', accent2: '#92ff7d', glow: 'rgba(57,255,20,0.40)', aura1: 'rgba(57,255,20,0.18)', aura2: 'rgba(57,255,20,0.11)', border: 'rgba(57,255,20,0.55)', name: 'ACID LIME' }
   };
+
+  function safeHexColor(value, fallback) {
+    return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : fallback;
+  }
+
+  function rgbaFromHex(hex, alpha) {
+    const safe = safeHexColor(hex, THEME_MAP.crimson.accent);
+    const value = parseInt(safe.slice(1), 16);
+    return 'rgba(' + ((value >> 16) & 255) + ',' + ((value >> 8) & 255) + ',' + (value & 255) + ',' + alpha + ')';
+  }
+
+  function themeForHomeConfig(config) {
+    const key = (config && config.theme) || 'crimson';
+    if (typeof key === 'string' && key.startsWith('custom:')) {
+      const name = key.slice(7);
+      const custom = ((config && config.custom_themes) || []).find(item => item && item.name === name);
+      if (custom) {
+        const accent = safeHexColor(custom.a, THEME_MAP.crimson.accent);
+        const accent2 = safeHexColor(custom.b, THEME_MAP.crimson.accent2);
+        return {
+          accent: accent,
+          accent2: accent2,
+          glow: rgbaFromHex(accent, 0.45),
+          aura1: rgbaFromHex(accent, 0.22),
+          aura2: rgbaFromHex(accent, 0.14),
+          border: rgbaFromHex(accent, 0.55),
+          name: 'CUSTOM ' + custom.name
+        };
+      }
+    }
+    return THEME_MAP[key] || THEME_MAP.crimson;
+  }
+
+  const brandEmblem = document.querySelector('.brand-emblem');
+  const defaultBrandLogo = brandEmblem.firstElementChild.cloneNode(true);
+  const customBackground = document.getElementById('custom-background');
+  const homeAssetPaths = { logo: null, background: null };
+  const homeAssetData = { logo: '', background: '' };
+  let latestHomeConfig = {};
+
+  function applyHomeAssets(config) {
+    const currentLogo = brandEmblem.querySelector('img.custom-logo');
+    if (homeAssetData.logo) {
+      if (!currentLogo || currentLogo.getAttribute('src') !== homeAssetData.logo) {
+        const image = document.createElement('img');
+        image.className = 'custom-logo';
+        image.alt = 'VEL';
+        image.src = homeAssetData.logo;
+        image.onerror = () => {
+          homeAssetData.logo = '';
+          applyHomeAssets(latestHomeConfig);
+        };
+        brandEmblem.replaceChildren(image);
+      }
+    } else if (currentLogo || !brandEmblem.firstElementChild) {
+      brandEmblem.replaceChildren(defaultBrandLogo.cloneNode(true));
+    }
+
+    const hasBackground = !!homeAssetData.background;
+    document.body.classList.toggle('has-custom-background', hasBackground);
+    customBackground.style.backgroundImage = hasBackground
+      ? 'url("' + homeAssetData.background + '")'
+      : 'none';
+    const opacity = Number.isInteger(config && config.background_overlay_opacity)
+      ? Math.max(0, Math.min(100, config.background_overlay_opacity))
+      : 42;
+    customBackground.style.setProperty('--background-overlay-opacity', String(opacity / 100));
+  }
+
+  function syncHomeAssets(config) {
+    latestHomeConfig = config || {};
+    const logoPath = latestHomeConfig.custom_logo_path || '';
+    const backgroundPath = latestHomeConfig.custom_background_path || '';
+    if (homeAssetPaths.logo !== logoPath) {
+      homeAssetPaths.logo = logoPath;
+      homeAssetData.logo = '';
+      if (logoPath) {
+        withApi(api => api.get_custom_asset('logo').then(data => {
+          if (latestHomeConfig.custom_logo_path !== logoPath) return;
+          homeAssetData.logo = typeof data === 'string' ? data : '';
+          applyHomeAssets(latestHomeConfig);
+        }));
+      }
+    }
+    if (homeAssetPaths.background !== backgroundPath) {
+      homeAssetPaths.background = backgroundPath;
+      homeAssetData.background = '';
+      if (backgroundPath) {
+        withApi(api => api.get_custom_asset('background').then(data => {
+          if (latestHomeConfig.custom_background_path !== backgroundPath) return;
+          homeAssetData.background = typeof data === 'string' ? data : '';
+          applyHomeAssets(latestHomeConfig);
+        }));
+      }
+    }
+    applyHomeAssets(latestHomeConfig);
+  }
 
   const particleCanvas = document.getElementById('particle-canvas');
   const particleContext = particleCanvas.getContext('2d');
@@ -795,7 +903,8 @@
 
   function applyHomeState(state) {
     if (!state) return;
-    const t = THEME_MAP[(state.config && state.config.theme) || 'crimson'] || THEME_MAP.crimson;
+    const config = state.config || {};
+    const t = themeForHomeConfig(config);
     const r = document.documentElement.style;
     r.setProperty('--accent', t.accent);
     r.setProperty('--accent2', t.accent2);
@@ -804,8 +913,9 @@
     r.setProperty('--aura2', t.aura2);
     r.setProperty('--accent-border', t.border);
     particleColor = t.accent;
-    setDashboardMode((state.config && state.config.performance_mode) || 'full');
+    setDashboardMode(config.performance_mode || 'full');
     applySystemStats(state.system_stats);
+    syncHomeAssets(config);
     document.getElementById('hero-sub').textContent = 'GAMING SOCIAL BROWSER // ' + t.name;
 
     const history = state.history || [];
@@ -817,7 +927,7 @@
     ff.textContent = state.ffmpeg_ready ? 'READY' : 'BASIC';
     ff.className = 'stat-val ' + (state.ffmpeg_ready ? 'badge-ok' : 'badge-warn');
 
-    const ck = (state.config && state.config.cookie_browser) || 'none';
+    const ck = config.cookie_browser || 'none';
     const cookieNames = { opera_gx: 'Opera GX', cookies_txt: 'Cookies.txt' };
     const cookieLabel = cookieNames[ck] || ck.replace(/_/g, ' ').replace(/\b\w/g, char => char.toUpperCase());
     document.getElementById('stat-cookie').textContent = ck === 'none' ? 'OFF' : cookieLabel;

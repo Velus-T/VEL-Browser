@@ -4,6 +4,9 @@ browser_profile/
 cookies.txt
 vel_history.json
 vel_bookmarks.json
+# Tệp do người dùng tự chọn trong phần tùy biến giao diện
+assets/custom_logo/
+assets/background/
 
 # Cache Python
 __pycache__/

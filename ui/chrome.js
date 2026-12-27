@@ -19,6 +19,37 @@
       lime:    { name: 'LIME',   accent: '#39ff14', accent2: '#92ff7d', glow: 'rgba(57,255,20,0.42)', soft: 'rgba(57,255,20,0.18)', border: 'rgba(57,255,20,0.62)' }
     };
 
+    function safeHexColor(value, fallback) {
+      return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : fallback;
+    }
+
+    function rgbaFromHex(hex, alpha) {
+      const safe = safeHexColor(hex, '#fa1e4e');
+      const value = parseInt(safe.slice(1), 16);
+      return 'rgba(' + ((value >> 16) & 255) + ',' + ((value >> 8) & 255) + ',' + (value & 255) + ',' + alpha + ')';
+    }
+
+    function themeForConfig(cfg) {
+      const key = (cfg && cfg.theme) || 'crimson';
+      if (typeof key === 'string' && key.startsWith('custom:')) {
+        const name = key.slice(7);
+        const custom = ((cfg && cfg.custom_themes) || []).find(item => item && item.name === name);
+        if (custom) {
+          const accent = safeHexColor(custom.a, THEMES.crimson.accent);
+          const accent2 = safeHexColor(custom.b, THEMES.crimson.accent2);
+          return {
+            name: custom.name,
+            accent: accent,
+            accent2: accent2,
+            glow: rgbaFromHex(accent, 0.48),
+            soft: rgbaFromHex(accent, 0.22),
+            border: rgbaFromHex(accent, 0.62)
+          };
+        }
+      }
+      return THEMES[key] || THEMES.crimson;
+    }
+
     const POST_PATTERNS = [
       /instagram\.com\/(?:p|reel|reels|tv)\/[A-Za-z0-9_-]+|instagram\.com\/stories\/[^/]+\/\d+/i,
       /tiktok\.com\/@[^/]+\/video\/\d+/i,
@@ -97,7 +128,12 @@
         focus_mode: false,
         overlay_btn: true,
         overlay_pos: 'inside',
-        performance_mode: 'full'
+        performance_mode: 'full',
+        custom_logo_path: '',
+        custom_background_path: '',
+        custom_themes: [],
+        background_overlay_opacity: 42,
+        background_apply_nav: false
       },
       tabs: [],
       active_tab_id: 'home',
@@ -272,6 +308,18 @@
       '.theme-card.active { border-color:var(--tc); box-shadow:0 0 12px var(--tg); }',
       '.theme-swatch { width:16px; height:16px; border-radius:3px; background:var(--tc); box-shadow:0 0 8px var(--tc); flex-shrink:0; }',
       '.theme-lbl { font-size:11px; font-weight:700; letter-spacing:0.6px; }',
+      '.theme-delete { margin-left:auto; width:20px; height:20px; background:#1b1e2f; color:var(--muted); border:1px solid var(--line); border-radius:3px; cursor:pointer; flex-shrink:0; }',
+      '.theme-delete:hover { color:#fff; border-color:#ff4d6d; }',
+      '.custom-theme-form,.file-setting { display:flex; flex-direction:column; gap:8px; }',
+      '.color-input-row,.file-action-row { display:flex; align-items:center; gap:7px; }',
+      '.color-input-row .paste-input { min-width:0; }',
+      '.color-input { width:38px; height:30px; padding:2px; background:#141624; border:1px solid var(--line); cursor:pointer; }',
+      '.file-action-row { flex-wrap:wrap; }',
+      '.setting-status { font-family:Consolas,monospace; color:var(--muted); font-size:10px; }',
+      '.range-setting { display:flex; align-items:center; gap:8px; }',
+      '.range-setting input[type=range] { width:126px; accent-color:var(--accent); }',
+      '.logo-btn .custom-logo { width:100%; height:100%; object-fit:contain; padding:4px; background:rgba(9,10,16,0.7); }',
+      ':host(.nav-bg-enabled) .sidebar,:host(.nav-bg-enabled) .topbar { background-image:linear-gradient(rgba(9,10,16,var(--nav-bg-overlay-opacity)),rgba(9,10,16,var(--nav-bg-overlay-opacity))),var(--custom-bg-image); background-size:cover; background-position:center; }',
       '.setting-row { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; background:#141624; border:1px solid var(--line); border-radius:4px; font-size:12px; }',
       'select { background:#0d0e17; color:#fff; border:1px solid var(--line); padding:4px 6px; border-radius:3px; font-family:Consolas,monospace; font-size:11px; max-width:190px; }',
       '.toggle { width:36px; height:20px; background:#26293d; border-radius:10px; position:relative; cursor:pointer; flex-shrink:0; }',
@@ -342,6 +390,78 @@
 
     // ---- Sidebar ----
     const btnLogo = el('button', { className: 'logo-btn', title: 'VEL Deck (Trang chủ)', onclick: () => go('vel://home') }, [ICONS.logo()]);
+    const requestedAssetPaths = { logo: null, background: null };
+    const customAssetData = { logo: '', background: '' };
+
+    function applyCustomAssets(cfg) {
+      const config = cfg || state.config || {};
+      const currentLogo = btnLogo.querySelector('.custom-logo');
+      if (customAssetData.logo) {
+        if (!currentLogo || currentLogo.getAttribute('src') !== customAssetData.logo) {
+          const image = el('img', {
+            className: 'custom-logo',
+            src: customAssetData.logo,
+            alt: 'VEL',
+            onerror: () => {
+              customAssetData.logo = '';
+              applyCustomAssets(state.config);
+            }
+          });
+          btnLogo.replaceChildren(image);
+        }
+      } else if (currentLogo) {
+        btnLogo.replaceChildren(ICONS.logo());
+      }
+
+      const navBackgroundEnabled = !!config.background_apply_nav && !!customAssetData.background;
+      host.classList.toggle('nav-bg-enabled', navBackgroundEnabled);
+      if (navBackgroundEnabled) {
+        host.style.setProperty('--custom-bg-image', 'url("' + customAssetData.background + '")');
+        const opacity = Number.isInteger(config.background_overlay_opacity)
+          ? Math.max(0, Math.min(100, config.background_overlay_opacity))
+          : 42;
+        host.style.setProperty('--nav-bg-overlay-opacity', String(opacity / 100));
+      } else {
+        host.style.removeProperty('--custom-bg-image');
+        host.style.removeProperty('--nav-bg-overlay-opacity');
+      }
+      customLogoStatus.textContent = config.custom_logo_path
+        ? 'Đang dùng logo tùy chỉnh'
+        : 'Đang dùng logo chữ V mặc định';
+      customBackgroundStatus.textContent = config.custom_background_path
+        ? 'Đang dùng ảnh nền tùy chỉnh trên VEL DECK'
+        : 'Đang dùng nền mặc định';
+    }
+
+    function syncCustomAssets(cfg) {
+      const config = cfg || state.config || {};
+      const logoPath = config.custom_logo_path || '';
+      const backgroundPath = config.background_apply_nav ? (config.custom_background_path || '') : '';
+      if (requestedAssetPaths.logo !== logoPath) {
+        requestedAssetPaths.logo = logoPath;
+        customAssetData.logo = '';
+        if (logoPath) {
+          withApi(api => api.get_custom_asset('logo').then(data => {
+            if ((state.config || {}).custom_logo_path !== logoPath) return;
+            customAssetData.logo = typeof data === 'string' ? data : '';
+            applyCustomAssets(state.config);
+          }));
+        }
+      }
+      if (requestedAssetPaths.background !== backgroundPath) {
+        requestedAssetPaths.background = backgroundPath;
+        customAssetData.background = '';
+        if (backgroundPath) {
+          withApi(api => api.get_custom_asset('background').then(data => {
+            if ((state.config || {}).custom_background_path !== backgroundPath) return;
+            customAssetData.background = typeof data === 'string' ? data : '';
+            applyCustomAssets(state.config);
+          }));
+        }
+      }
+      applyCustomAssets(config);
+    }
+
     const btnHome = el('button', { className: 'side-btn', title: 'Trang chủ VEL Deck', onclick: () => go('vel://home') }, [ICONS.home()]);
     const btnTikTok = el('button', { className: 'side-btn', title: 'TikTok', onclick: () => go('https://www.tiktok.com') }, [ICONS.tiktok()]);
     const btnInsta = el('button', { className: 'side-btn', title: 'Instagram', onclick: () => go('https://www.instagram.com') }, [ICONS.insta()]);
@@ -459,15 +579,111 @@
     ]);
 
     // ---- GX CONTROL Settings Drawer ----
-    const themeCards = Object.keys(THEMES).map(key => {
-      const t = THEMES[key];
-      const card = el('div', {
-        className: 'theme-card',
-        style: '--tc:' + t.accent + ';--tg:' + t.glow + ';',
-        onclick: () => patchConfig({ theme: key })
-      }, [el('div', { className: 'theme-swatch' }), el('div', { className: 'theme-lbl', text: t.name })]);
-      card.dataset.t = key;
-      return card;
+    let themeCards = [];
+    let renderedCustomThemes = '';
+    const themeGrid = el('div', { className: 'theme-grid' });
+
+    function renderThemeCards(cfg) {
+      const customThemes = (cfg && Array.isArray(cfg.custom_themes) ? cfg.custom_themes : [])
+        .filter(item => item && typeof item.name === 'string'
+          && /^#[0-9a-f]{6}$/i.test(item.a || '')
+          && /^#[0-9a-f]{6}$/i.test(item.b || ''));
+      const signature = JSON.stringify(customThemes);
+      if (signature === renderedCustomThemes && themeCards.length) return;
+      renderedCustomThemes = signature;
+      themeCards = [];
+      themeGrid.replaceChildren();
+      Object.keys(THEMES).forEach(key => {
+        const theme = THEMES[key];
+        const card = el('div', {
+          className: 'theme-card',
+          style: '--tc:' + theme.accent + ';--tg:' + theme.glow + ';',
+          onclick: () => patchConfig({ theme: key })
+        }, [el('div', { className: 'theme-swatch' }), el('div', { className: 'theme-lbl', text: theme.name })]);
+        card.dataset.t = key;
+        themeCards.push(card);
+        themeGrid.appendChild(card);
+      });
+      customThemes.forEach(theme => {
+        const accent = safeHexColor(theme.a, THEMES.crimson.accent);
+        const card = el('div', {
+          className: 'theme-card',
+          style: '--tc:' + accent + ';--tg:' + rgbaFromHex(accent, 0.48) + ';',
+          onclick: () => patchConfig({ theme: 'custom:' + theme.name })
+        }, [
+          el('div', { className: 'theme-swatch' }),
+          el('div', { className: 'theme-lbl', text: theme.name }),
+          el('button', {
+            className: 'theme-delete',
+            title: 'Xóa theme tùy chỉnh',
+            text: '×',
+            onclick: event => {
+              event.stopPropagation();
+              withApi(api => api.delete_custom_theme(theme.name));
+            }
+          })
+        ]);
+        card.dataset.t = 'custom:' + theme.name;
+        themeCards.push(card);
+        themeGrid.appendChild(card);
+      });
+    }
+
+    const customThemeNameInput = el('input', {
+      className: 'paste-input',
+      type: 'text',
+      maxlength: '32',
+      placeholder: 'Tên theme (tối đa 32 ký tự)'
+    });
+    const customThemeColorA = el('input', { className: 'color-input', type: 'color', value: '#fa1e4e', title: 'Màu accent chính' });
+    const customThemeColorB = el('input', { className: 'color-input', type: 'color', value: '#ff6086', title: 'Màu accent phụ' });
+    const customThemeStatus = el('span', { className: 'setting-status', text: '0/10 theme tùy chỉnh' });
+    const btnSaveCustomTheme = el('button', {
+      className: 'btn-mini',
+      text: 'LƯU THEME NÀY',
+      onclick: () => {
+        const name = customThemeNameInput.value.trim();
+        withApi(api => api.save_custom_theme(name, {
+          a: customThemeColorA.value,
+          b: customThemeColorB.value
+        }));
+      }
+    });
+
+    const customLogoStatus = el('span', { className: 'setting-status' });
+    const btnChooseLogo = el('button', {
+      className: 'btn-ghost',
+      text: 'CHỌN ẢNH LOGO MỚI',
+      onclick: () => withApi(api => api.set_custom_logo())
+    });
+    const btnResetLogo = el('button', {
+      className: 'btn-ghost',
+      text: 'KHÔI PHỤC MẶC ĐỊNH',
+      onclick: () => withApi(api => api.reset_logo())
+    });
+
+    const customBackgroundStatus = el('span', { className: 'setting-status' });
+    const btnChooseBackground = el('button', {
+      className: 'btn-ghost',
+      text: 'CHỌN ẢNH NỀN MỚI',
+      onclick: () => withApi(api => api.set_background_image())
+    });
+    const btnResetBackground = el('button', {
+      className: 'btn-ghost',
+      text: 'KHÔI PHỤC MẶC ĐỊNH',
+      onclick: () => withApi(api => api.reset_background())
+    });
+    const backgroundOverlaySlider = el('input', { type: 'range', min: '0', max: '100', step: '1' });
+    const backgroundOverlayValue = el('span', { className: 'setting-status' });
+    backgroundOverlaySlider.addEventListener('input', () => {
+      backgroundOverlayValue.textContent = backgroundOverlaySlider.value + '%';
+    });
+    backgroundOverlaySlider.addEventListener('change', () => {
+      patchConfig({ background_overlay_opacity: Number(backgroundOverlaySlider.value) });
+    });
+    const togBackgroundNav = el('div', {
+      className: 'toggle',
+      onclick: () => patchConfig({ background_apply_nav: !state.config.background_apply_nav })
     });
 
     const selCookie = el('select', { onchange: () => patchConfig({ cookie_browser: selCookie.value }) }, [
@@ -531,7 +747,34 @@
       ]),
       el('div', { className: 'dr-body' }, [
         el('div', { className: 'sec-lbl' }, [el('span', { text: 'NEON THEME' })]),
-        el('div', { className: 'theme-grid' }, themeCards),
+        themeGrid,
+        el('div', { className: 'sec-lbl' }, [el('span', { text: 'THEME TÙY CHỈNH' })]),
+        el('div', { className: 'custom-theme-form' }, [
+          customThemeNameInput,
+          el('div', { className: 'color-input-row' }, [
+            el('span', { className: 'setting-status', text: 'Accent chính' }),
+            customThemeColorA,
+            el('span', { className: 'setting-status', text: 'Accent phụ' }),
+            customThemeColorB
+          ]),
+          btnSaveCustomTheme,
+          customThemeStatus
+        ]),
+        el('div', { className: 'sec-lbl' }, [el('span', { text: 'LOGO TÙY CHỈNH' })]),
+        el('div', { className: 'file-setting' }, [
+          customLogoStatus,
+          el('div', { className: 'file-action-row' }, [btnChooseLogo, btnResetLogo])
+        ]),
+        el('div', { className: 'sec-lbl' }, [el('span', { text: 'ẢNH NỀN' })]),
+        el('div', { className: 'file-setting' }, [
+          customBackgroundStatus,
+          el('div', { className: 'file-action-row' }, [btnChooseBackground, btnResetBackground]),
+          el('div', { className: 'setting-row' }, [
+            el('span', { text: 'Độ tối overlay' }),
+            el('div', { className: 'range-setting' }, [backgroundOverlaySlider, backgroundOverlayValue])
+          ]),
+          el('div', { className: 'setting-row' }, [el('span', { text: 'Áp dụng cho thanh điều hướng' }), togBackgroundNav])
+        ]),
         el('div', { className: 'sec-lbl' }, [el('span', { text: 'CHẾ ĐỘ HIỆU NĂNG' })]),
         el('div', { className: 'setting-row' }, [el('span', { text: 'Mức hiệu ứng giao diện' }), selPerformanceMode]),
         el('div', { className: 'sec-lbl' }, [el('span', { text: 'NÚT TẢI KIỂU CỐC CỐC' })]),
@@ -1283,12 +1526,13 @@
       playSfx(patch.theme && patch.theme !== state.config.theme ? 'theme' : 'click');
       state.config = Object.assign({}, state.config, patch);
       applyTheme(state.config);
+      applyCustomAssets(state.config);
       if (typeof homeSync === 'function') homeSync(state);
       withApi(api => api.update_config(patch));
     }
 
     function applyTheme(cfg) {
-      const t = THEMES[(cfg && cfg.theme) || 'crimson'] || THEMES.crimson;
+      const t = themeForConfig(cfg);
       const isLow = (cfg && cfg.glow) === 'low';
       host.style.setProperty('--accent', t.accent);
       host.style.setProperty('--accent2', t.accent2);
@@ -1303,6 +1547,7 @@
       drawerDownloads.classList.toggle('top-full', focus);
       drawerSettings.classList.toggle('top-full', focus);
 
+      renderThemeCards(cfg);
       themeCards.forEach(c => c.classList.toggle('active', c.dataset.t === ((cfg && cfg.theme) || 'crimson')));
       qualityChips.forEach(c => c.classList.toggle('active', c.dataset.q === ((cfg && cfg.quality) || 'best')));
       selCookie.value = (cfg && cfg.cookie_browser) || 'none';
@@ -1314,6 +1559,14 @@
       selOverlayPos.value = (cfg && cfg.overlay_pos) || 'inside';
       togOverlay.classList.toggle('on', !cfg || cfg.overlay_btn !== false);
       togSfx.classList.toggle('on', !!(cfg && cfg.sfx));
+      const customThemeCount = (cfg && Array.isArray(cfg.custom_themes) ? cfg.custom_themes : []).length;
+      customThemeStatus.textContent = customThemeCount + '/10 theme tùy chỉnh';
+      const overlayOpacity = Number.isInteger(cfg && cfg.background_overlay_opacity)
+        ? Math.max(0, Math.min(100, cfg.background_overlay_opacity))
+        : 42;
+      backgroundOverlaySlider.value = String(overlayOpacity);
+      backgroundOverlayValue.textContent = overlayOpacity + '%';
+      togBackgroundNav.classList.toggle('on', !!(cfg && cfg.background_apply_nav));
       setMediaDetection(!cfg || cfg.overlay_btn !== false);
     }
 
@@ -1416,6 +1669,7 @@
       state = next;
       stateSynced = true;
       applyTheme(state.config || {});
+      syncCustomAssets(state.config || {});
       renderTabs();
       renderDownloads();
       highlightSidebar();

@@ -2,6 +2,7 @@ import base64
 import binascii
 import http.cookiejar
 import hmac
+import io
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import sys
 import threading
 import time
 import traceback
+import xml.etree.ElementTree as ET
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -24,10 +26,23 @@ except (ImportError, OSError) as e:
     psutil = None
     print(f"[VEL SYSTEM STATS] psutil không khả dụng, sẽ dùng mô phỏng: {e}")
 
+try:
+    from PIL import Image as PILImage
+    from PIL import ImageOps as PILImageOps
+    from PIL.Image import DecompressionBombError as PILDecompressionBombError
+except (ImportError, OSError) as e:
+    PILImage = None
+    PILImageOps = None
+    PILDecompressionBombError = OSError
+    print(f"[VEL IMAGE] Pillow không khả dụng, chức năng ảnh raster sẽ bị tắt: {e}")
+
 BASE_DIR = Path(__file__).resolve().parent
 UI_DIR = BASE_DIR / "ui"
 HOME_PATH = UI_DIR / "home.html"
 CHROME_JS_PATH = UI_DIR / "chrome.js"
+ASSETS_DIR = BASE_DIR / "assets"
+CUSTOM_LOGO_DIR = ASSETS_DIR / "custom_logo"
+CUSTOM_BACKGROUND_DIR = ASSETS_DIR / "background"
 DOWNLOAD_DIR = BASE_DIR / "downloads"
 BIN_DIR = BASE_DIR / "bin"
 PROFILE_DIR = BASE_DIR / "browser_profile"
@@ -56,6 +71,38 @@ DEFAULT_CONFIG = {
     "overlay_btn": True,
     "overlay_pos": "inside",
     "performance_mode": "full",
+    "custom_logo_path": "",
+    "custom_background_path": "",
+    "custom_themes": [],
+    "background_overlay_opacity": 42,
+    "background_apply_nav": False,
+}
+
+PRESET_THEME_NAMES = {
+    "crimson": "GX RED",
+    "cyan": "CYAN",
+    "violet": "VIOLET",
+    "lime": "LIME",
+}
+MAX_CUSTOM_THEMES = 10
+MAX_LOGO_BYTES = 5 * 1024 * 1024
+MAX_BACKGROUND_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_PIXELS = 40_000_000
+LOGO_MAX_EDGE = 512
+BACKGROUND_MAX_EDGE = 6000
+CUSTOM_ASSET_TYPES = {
+    "logo": {
+        "config_key": "custom_logo_path",
+        "directory": CUSTOM_LOGO_DIR,
+        "extensions": {".png", ".jpg", ".jpeg", ".svg", ".webp"},
+        "max_bytes": MAX_LOGO_BYTES,
+    },
+    "background": {
+        "config_key": "custom_background_path",
+        "directory": CUSTOM_BACKGROUND_DIR,
+        "extensions": {".png", ".jpg", ".jpeg", ".webp"},
+        "max_bytes": MAX_BACKGROUND_BYTES,
+    },
 }
 
 DEFAULT_TABS = [
@@ -117,8 +164,157 @@ def load_json(path: Path, fallback):
 def save_json(path: Path, data):
     try:
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return True
     except Exception as e:
         print(f"[VEL] Khong ghi duoc {path.name}: {e}")
+        return False
+
+
+def _normalize_hex_color(value):
+    if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        return None
+    return value.lower()
+
+
+def _normalize_theme_name(value):
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not 1 <= len(name) <= 32 or not name[0].isalnum():
+        return None
+    if any(not (char.isalnum() or char in " _-") for char in name):
+        return None
+    reserved = set(PRESET_THEME_NAMES) | {name.casefold() for name in PRESET_THEME_NAMES.values()}
+    if name.casefold() in reserved:
+        return None
+    return name
+
+
+def _normalize_custom_themes(value):
+    if not isinstance(value, list):
+        return []
+    themes = []
+    names = {name.casefold() for name in PRESET_THEME_NAMES}
+    names.update(name.casefold() for name in PRESET_THEME_NAMES.values())
+    for item in value:
+        if len(themes) >= MAX_CUSTOM_THEMES or not isinstance(item, dict):
+            continue
+        name = _normalize_theme_name(item.get("name"))
+        color_a = _normalize_hex_color(item.get("a"))
+        color_b = _normalize_hex_color(item.get("b"))
+        if not name or not color_a or not color_b or name.casefold() in names:
+            continue
+        names.add(name.casefold())
+        themes.append({"name": name, "a": color_a, "b": color_b})
+    return themes
+
+
+def _image_format_from_magic(data: bytes):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "WEBP"
+    return None
+
+
+def _sanitize_svg(data: bytes):
+    if b"\x00" in data:
+        raise ValueError("SVG chứa byte null")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ValueError("SVG phải được mã hóa UTF-8") from e
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
+        raise ValueError("SVG không được chứa DTD hoặc entity")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as e:
+        raise ValueError("Nội dung SVG không hợp lệ") from e
+    if root.tag.rsplit("}", 1)[-1].lower() != "svg":
+        raise ValueError("Tệp không có phần tử gốc SVG")
+
+    blocked_tags = {"script", "foreignobject", "iframe", "object", "embed", "audio", "video"}
+    for element in root.iter():
+        tag = element.tag.rsplit("}", 1)[-1].lower()
+        if tag in blocked_tags:
+            raise ValueError("SVG chứa phần tử không an toàn")
+        for attr_name, attr_value in element.attrib.items():
+            attr = attr_name.rsplit("}", 1)[-1].lower()
+            value = attr_value.strip()
+            if attr.startswith("on") or "javascript:" in value.lower():
+                raise ValueError("SVG chứa thuộc tính không an toàn")
+            if attr in ("href", "src") and value and not value.startswith("#"):
+                raise ValueError("SVG không được tham chiếu tài nguyên bên ngoài")
+            if "@import" in value.lower() or "expression(" in value.lower():
+                raise ValueError("SVG chứa CSS không an toàn")
+            if re.search(r"url\s*\(\s*(?!['\"]?#)", value, re.IGNORECASE):
+                raise ValueError("SVG không được tải tài nguyên CSS bên ngoài")
+        if element.text and re.search(r"@import|javascript:|url\s*\(\s*(?!['\"]?#)", element.text, re.IGNORECASE):
+            raise ValueError("SVG chứa CSS không an toàn")
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _decode_raster_image(data: bytes, extension: str):
+    if PILImage is None or PILImageOps is None:
+        raise RuntimeError("Cần cài Pillow để xử lý ảnh raster")
+    expected_format = {
+        ".png": "PNG",
+        ".jpg": "JPEG",
+        ".jpeg": "JPEG",
+        ".webp": "WEBP",
+    }.get(extension.lower())
+    if not expected_format or _image_format_from_magic(data) != expected_format:
+        raise ValueError("Đuôi tệp không khớp magic bytes của ảnh")
+    try:
+        with PILImage.open(io.BytesIO(data)) as image:
+            if image.format != expected_format:
+                raise ValueError("Định dạng ảnh giải mã không khớp")
+            width, height = image.size
+            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+                raise ValueError("Kích thước ảnh vượt giới hạn an toàn")
+            image.verify()
+        with PILImage.open(io.BytesIO(data)) as image:
+            image.load()
+            return PILImageOps.exif_transpose(image).copy()
+    except (OSError, ValueError, PILDecompressionBombError) as e:
+        if isinstance(e, ValueError):
+            raise
+        raise ValueError("Ảnh bị lỗi hoặc không thể giải mã an toàn") from e
+
+
+def _encode_logo_image(data: bytes, extension: str):
+    if extension.lower() == ".svg":
+        return _sanitize_svg(data), ".svg"
+    image = _decode_raster_image(data, extension)
+    image.thumbnail((LOGO_MAX_EDGE, LOGO_MAX_EDGE), PILImage.Resampling.LANCZOS)
+    output = io.BytesIO()
+    image_format = _image_format_from_magic(data)
+    save_options = {"optimize": True}
+    if image_format == "JPEG":
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
+        save_options.update(quality=92, progressive=True)
+    elif image_format == "WEBP":
+        save_options.update(quality=92, method=5)
+    image.save(output, format=image_format, **save_options)
+    return output.getvalue(), extension.lower()
+
+
+def _encode_background_image(data: bytes, extension: str):
+    image = _decode_raster_image(data, extension)
+    if max(image.size) > BACKGROUND_MAX_EDGE:
+        image.thumbnail((BACKGROUND_MAX_EDGE, BACKGROUND_MAX_EDGE), PILImage.Resampling.LANCZOS)
+    if image.mode not in ("RGB", "RGBA"):
+        has_alpha = "A" in image.getbands() or "transparency" in image.info
+        image = image.convert("RGBA" if has_alpha else "RGB")
+    for quality in (90, 84, 78, 72):
+        output = io.BytesIO()
+        image.save(output, format="WEBP", quality=quality, method=5)
+        if output.tell() <= MAX_BACKGROUND_BYTES:
+            return output.getvalue(), ".webp"
+    raise ValueError("Ảnh nền sau nén vẫn vượt giới hạn 8 MB")
 
 
 def find_ffmpeg():
@@ -427,7 +623,25 @@ class VelAPI:
         self._window = None
         self._token = secrets.token_hex(32)
         self._lock = threading.Lock()
-        self._config = {**DEFAULT_CONFIG, **load_json(CONFIG_PATH, {})}
+        loaded_config = load_json(CONFIG_PATH, {})
+        if not isinstance(loaded_config, dict):
+            loaded_config = {}
+        self._config = {**DEFAULT_CONFIG, **loaded_config}
+        self._config["custom_themes"] = _normalize_custom_themes(self._config.get("custom_themes"))
+        if not isinstance(self._config.get("custom_logo_path"), str):
+            self._config["custom_logo_path"] = ""
+        if not isinstance(self._config.get("custom_background_path"), str):
+            self._config["custom_background_path"] = ""
+        opacity = self._config.get("background_overlay_opacity")
+        if isinstance(opacity, bool) or not isinstance(opacity, int) or not 0 <= opacity <= 100:
+            self._config["background_overlay_opacity"] = DEFAULT_CONFIG["background_overlay_opacity"]
+        if not isinstance(self._config.get("background_apply_nav"), bool):
+            self._config["background_apply_nav"] = False
+        theme = self._config.get("theme")
+        if not isinstance(theme, str) or (theme not in PRESET_THEME_NAMES and not any(
+            theme == f"custom:{entry['name']}" for entry in self._config["custom_themes"]
+        )):
+            self._config["theme"] = "crimson"
         self._history = load_json(HISTORY_PATH, [])
         if not isinstance(self._history, list):
             self._history = []
@@ -578,6 +792,119 @@ class VelAPI:
             return None
         return target
 
+    def _resolve_custom_asset(self, kind: str, relative_path=None):
+        spec = CUSTOM_ASSET_TYPES.get(kind)
+        if not spec:
+            return None
+        if relative_path is None:
+            relative_path = self._config.get(spec["config_key"])
+        if not isinstance(relative_path, str) or not relative_path:
+            return None
+        try:
+            relative = Path(relative_path)
+            if relative.is_absolute() or ".." in relative.parts:
+                return None
+            target = (BASE_DIR / relative).resolve()
+            target.relative_to(spec["directory"].resolve())
+        except (OSError, RuntimeError, ValueError):
+            print(f"[VEL SECURITY WARNING] Từ chối asset nằm ngoài thư mục {kind}")
+            return None
+        if target.suffix.lower() not in spec["extensions"]:
+            return None
+        return target
+
+    def _read_selected_image(self, kind: str, source_path: Path):
+        spec = CUSTOM_ASSET_TYPES[kind]
+        source = source_path.resolve(strict=True)
+        if not source.is_file():
+            raise ValueError("Đường dẫn chọn không phải tệp")
+        extension = source.suffix.lower()
+        if extension not in spec["extensions"]:
+            raise ValueError("Định dạng tệp không được hỗ trợ")
+        size = source.stat().st_size
+        if size <= 0 or size > spec["max_bytes"]:
+            limit_mb = spec["max_bytes"] // (1024 * 1024)
+            raise ValueError(f"Tệp phải có dung lượng từ 1 byte đến {limit_mb} MB")
+        content = source.read_bytes()
+        if len(content) != size or len(content) > spec["max_bytes"]:
+            raise ValueError("Không thể đọc an toàn toàn bộ tệp đã chọn")
+        if kind == "logo":
+            return _encode_logo_image(content, extension)
+        return _encode_background_image(content, extension)
+
+    def _install_custom_asset(self, kind: str, content: bytes, extension: str):
+        spec = CUSTOM_ASSET_TYPES[kind]
+        if not content or len(content) > spec["max_bytes"]:
+            raise ValueError("Ảnh sau xử lý vượt giới hạn dung lượng")
+        spec["directory"].mkdir(parents=True, exist_ok=True)
+        filename = f"{kind}_{secrets.token_hex(8)}{extension}"
+        destination = spec["directory"] / filename
+        temporary = destination.with_name(destination.name + ".tmp")
+        try:
+            temporary.write_bytes(content)
+            os.replace(temporary, destination)
+        except OSError:
+            if temporary.exists():
+                temporary.unlink()
+            raise
+
+        with self._lock:
+            previous_reference = self._config.get(spec["config_key"], "")
+            self._config[spec["config_key"]] = destination.relative_to(BASE_DIR).as_posix()
+            if not save_json(CONFIG_PATH, self._config):
+                self._config[spec["config_key"]] = previous_reference
+                if destination.exists():
+                    destination.unlink()
+                raise OSError("Không lưu được cấu hình ảnh tùy chỉnh")
+
+        previous_path = self._resolve_custom_asset(kind, previous_reference)
+        if previous_path and previous_path != destination and previous_path.exists():
+            try:
+                previous_path.unlink()
+            except OSError as e:
+                print(f"[VEL IMAGE WARNING] Không xóa được asset cũ {previous_path.name}: {e}")
+        return destination
+
+    def _clear_custom_asset_reference(self, kind: str, stale_reference: str):
+        spec = CUSTOM_ASSET_TYPES[kind]
+        changed = False
+        with self._lock:
+            if self._config.get(spec["config_key"]) == stale_reference:
+                old_reference = self._config[spec["config_key"]]
+                self._config[spec["config_key"]] = ""
+                if save_json(CONFIG_PATH, self._config):
+                    changed = True
+                else:
+                    self._config[spec["config_key"]] = old_reference
+        if changed:
+            self._broadcast_state(force=True)
+
+    def _select_image_file(self, kind: str):
+        if self._window is None:
+            raise RuntimeError("Cửa sổ VEL chưa sẵn sàng để mở hộp thoại")
+        if kind == "logo":
+            file_types = (
+                "PNG images (*.png)",
+                "JPEG images (*.jpg;*.jpeg)",
+                "SVG images (*.svg)",
+                "WebP images (*.webp)",
+            )
+        else:
+            file_types = (
+                "PNG images (*.png)",
+                "JPEG images (*.jpg;*.jpeg)",
+                "WebP images (*.webp)",
+            )
+        selected = self._window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            directory=str(BASE_DIR),
+            allow_multiple=False,
+            file_types=file_types,
+        )
+        if not selected:
+            return None
+        return Path(selected[0])
+
     def log_error(self, token: str, message: str):
         if not self._authorized(token, "log_error"):
             return False
@@ -594,15 +921,226 @@ class VelAPI:
             return self._snapshot()
         if not isinstance(patch, dict):
             return self._snapshot()
-        allowed = ("theme", "quality", "cookie_browser", "sfx", "glow", "focus_mode", "overlay_btn", "overlay_pos", "performance_mode")
+        allowed = (
+            "theme", "quality", "cookie_browser", "sfx", "glow", "focus_mode",
+            "overlay_btn", "overlay_pos", "performance_mode",
+            "background_overlay_opacity", "background_apply_nav",
+        )
         with self._lock:
             for k in allowed:
                 if k in patch:
                     if k == "performance_mode" and patch[k] not in ("full", "balanced", "eco"):
                         continue
+                    if k == "theme":
+                        theme = patch[k]
+                        if not isinstance(theme, str):
+                            continue
+                        custom_names = {entry["name"] for entry in self._config["custom_themes"]}
+                        if theme not in PRESET_THEME_NAMES and theme not in {
+                            f"custom:{name}" for name in custom_names
+                        }:
+                            print("[VEL SECURITY WARNING] Bỏ qua theme không hợp lệ")
+                            continue
+                    if k == "background_overlay_opacity" and (
+                        isinstance(patch[k], bool)
+                        or not isinstance(patch[k], int)
+                        or not 0 <= patch[k] <= 100
+                    ):
+                        continue
+                    if k == "background_apply_nav" and not isinstance(patch[k], bool):
+                        continue
                     self._config[k] = patch[k]
             save_json(CONFIG_PATH, self._config)
         print(f"[VEL] Config updated: {patch}")
+        return self._snapshot()
+
+    def set_custom_logo(self, token: str):
+        if not self._authorized(token, "set_custom_logo"):
+            return self._snapshot()
+        try:
+            source = self._select_image_file("logo")
+            if source is None:
+                return self._snapshot()
+            content, extension = self._read_selected_image("logo", source)
+            self._install_custom_asset("logo", content, extension)
+        except (OSError, RuntimeError, ValueError) as e:
+            print(f"[VEL IMAGE ERROR] Không thể đặt logo tùy chỉnh: {e}")
+            self._toast(f"Không thể đổi logo: {e}", "error")
+            return self._snapshot()
+        self._toast("Đã cập nhật logo tùy chỉnh", "success")
+        self._broadcast_state(force=True)
+        return self._snapshot()
+
+    def reset_logo(self, token: str):
+        if not self._authorized(token, "reset_logo"):
+            return self._snapshot()
+        spec = CUSTOM_ASSET_TYPES["logo"]
+        persisted = True
+        with self._lock:
+            old_reference = self._config.get(spec["config_key"], "")
+            self._config[spec["config_key"]] = ""
+            if not save_json(CONFIG_PATH, self._config):
+                self._config[spec["config_key"]] = old_reference
+                persisted = False
+        if not persisted:
+            self._toast("Không thể lưu cấu hình logo mặc định", "error")
+            return self._snapshot()
+        old_path = self._resolve_custom_asset("logo", old_reference)
+        if old_path and old_path.exists():
+            try:
+                old_path.unlink()
+            except OSError as e:
+                print(f"[VEL IMAGE WARNING] Không xóa được logo cũ: {e}")
+        self._toast("Đã khôi phục logo mặc định", "success")
+        self._broadcast_state(force=True)
+        return self._snapshot()
+
+    def set_background_image(self, token: str):
+        if not self._authorized(token, "set_background_image"):
+            return self._snapshot()
+        try:
+            source = self._select_image_file("background")
+            if source is None:
+                return self._snapshot()
+            content, extension = self._read_selected_image("background", source)
+            self._install_custom_asset("background", content, extension)
+        except (OSError, RuntimeError, ValueError) as e:
+            print(f"[VEL IMAGE ERROR] Không thể đặt ảnh nền: {e}")
+            self._toast(f"Không thể đổi ảnh nền: {e}", "error")
+            return self._snapshot()
+        self._toast("Đã cập nhật ảnh nền tùy chỉnh", "success")
+        self._broadcast_state(force=True)
+        return self._snapshot()
+
+    def reset_background(self, token: str):
+        if not self._authorized(token, "reset_background"):
+            return self._snapshot()
+        spec = CUSTOM_ASSET_TYPES["background"]
+        persisted = True
+        with self._lock:
+            old_reference = self._config.get(spec["config_key"], "")
+            self._config[spec["config_key"]] = ""
+            if not save_json(CONFIG_PATH, self._config):
+                self._config[spec["config_key"]] = old_reference
+                persisted = False
+        if not persisted:
+            self._toast("Không thể lưu cấu hình nền mặc định", "error")
+            return self._snapshot()
+        old_path = self._resolve_custom_asset("background", old_reference)
+        if old_path and old_path.exists():
+            try:
+                old_path.unlink()
+            except OSError as e:
+                print(f"[VEL IMAGE WARNING] Không xóa được ảnh nền cũ: {e}")
+        self._toast("Đã khôi phục ảnh nền mặc định", "success")
+        self._broadcast_state(force=True)
+        return self._snapshot()
+
+    def get_custom_asset(self, token: str, kind: str):
+        if not self._authorized(token, "get_custom_asset"):
+            return ""
+        if not isinstance(kind, str) or kind not in CUSTOM_ASSET_TYPES:
+            print("[VEL SECURITY WARNING] Từ chối loại asset không hợp lệ")
+            return ""
+        spec = CUSTOM_ASSET_TYPES[kind]
+        with self._lock:
+            relative_path = self._config.get(spec["config_key"], "")
+        if not relative_path:
+            return ""
+        target = self._resolve_custom_asset(kind, relative_path)
+        if target is None or not target.is_file():
+            print(f"[VEL IMAGE WARNING] Asset {kind} không tồn tại hoặc đường dẫn không hợp lệ")
+            self._clear_custom_asset_reference(kind, relative_path)
+            return ""
+        try:
+            content = target.read_bytes()
+            if not content or len(content) > spec["max_bytes"]:
+                raise ValueError("Dung lượng asset không hợp lệ")
+            extension = target.suffix.lower()
+            if extension == ".svg":
+                content = _sanitize_svg(content)
+                mime = "image/svg+xml"
+            else:
+                _decode_raster_image(content, extension)
+                mime = {
+                    ".png": "image/png",
+                    ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg",
+                    ".webp": "image/webp",
+                }[extension]
+        except RuntimeError as e:
+            print(f"[VEL IMAGE WARNING] Không thể đọc asset {kind}: {e}")
+            return ""
+        except (OSError, ValueError) as e:
+            print(f"[VEL IMAGE WARNING] Asset {kind} bị lỗi, dùng mặc định: {e}")
+            self._clear_custom_asset_reference(kind, relative_path)
+            return ""
+        return f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
+
+    def save_custom_theme(self, token: str, name: str, colors):
+        if not self._authorized(token, "save_custom_theme"):
+            return self._snapshot()
+        theme_name = _normalize_theme_name(name)
+        if not theme_name or not isinstance(colors, dict):
+            self._toast("Tên theme không hợp lệ", "error")
+            return self._snapshot()
+        color_a = _normalize_hex_color(colors.get("a"))
+        color_b = _normalize_hex_color(colors.get("b"))
+        if not color_a or not color_b:
+            self._toast("Màu theme phải có định dạng #RRGGBB", "error")
+            return self._snapshot()
+
+        failure_message = None
+        with self._lock:
+            themes = list(self._config["custom_themes"])
+            used_names = {theme["name"].casefold() for theme in themes}
+            reserved_names = {key.casefold() for key in PRESET_THEME_NAMES}
+            reserved_names.update(value.casefold() for value in PRESET_THEME_NAMES.values())
+            if theme_name.casefold() in used_names | reserved_names:
+                failure_message = "Tên theme đã được sử dụng"
+            elif len(themes) >= MAX_CUSTOM_THEMES:
+                failure_message = "Chỉ có thể lưu tối đa 10 theme tùy chỉnh"
+            else:
+                old_theme = self._config.get("theme")
+                self._config["custom_themes"] = themes + [{"name": theme_name, "a": color_a, "b": color_b}]
+                self._config["theme"] = f"custom:{theme_name}"
+                if not save_json(CONFIG_PATH, self._config):
+                    self._config["custom_themes"] = themes
+                    self._config["theme"] = old_theme
+                    failure_message = "Không thể lưu theme tùy chỉnh"
+        if failure_message:
+            self._toast(failure_message, "error")
+            return self._snapshot()
+        self._toast(f"Đã lưu theme {theme_name}", "success")
+        self._broadcast_state(force=True)
+        return self._snapshot()
+
+    def delete_custom_theme(self, token: str, name: str):
+        if not self._authorized(token, "delete_custom_theme"):
+            return self._snapshot()
+        if not isinstance(name, str):
+            self._toast("Tên theme không hợp lệ", "error")
+            return self._snapshot()
+        failure_message = None
+        with self._lock:
+            themes = list(self._config["custom_themes"])
+            target = next((item for item in themes if item["name"].casefold() == name.casefold()), None)
+            if target is None:
+                failure_message = "Không tìm thấy theme tùy chỉnh"
+            else:
+                old_theme = self._config.get("theme")
+                self._config["custom_themes"] = [item for item in themes if item is not target]
+                if old_theme == f"custom:{target['name']}":
+                    self._config["theme"] = "crimson"
+                if not save_json(CONFIG_PATH, self._config):
+                    self._config["custom_themes"] = themes
+                    self._config["theme"] = old_theme
+                    failure_message = "Không thể xóa theme tùy chỉnh"
+        if failure_message:
+            self._toast(failure_message, "error")
+            return self._snapshot()
+        self._toast(f"Đã xóa theme {target['name']}", "success")
+        self._broadcast_state(force=True)
         return self._snapshot()
 
     def navigate(self, token: str, raw_url: str, tab_id: str = None):
