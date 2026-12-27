@@ -1,0 +1,16 @@
+﻿# Thư mục tải về và dữ liệu cá nhân
+downloads/
+browser_profile/
+cookies.txt
+vel_history.json
+vel_bookmarks.json
+
+# Cache Python
+__pycache__/
+*.pyc
+
+# Thư mục bin (ffmpeg...) nếu quá nặng, hoặc bỏ dòng này nếu muốn giữ
+bin/
+
+# File cấu hình cá nhân có thể chứa thông tin máy riêng
+vel_config.json
