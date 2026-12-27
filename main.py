@@ -2,6 +2,7 @@ import base64
 import binascii
 import http.cookiejar
 import hmac
+import http.server
 import io
 import json
 import os
@@ -79,8 +80,13 @@ DEFAULT_CONFIG = {
     "custom_themes": [],
     "background_overlay_opacity": 42,
     "background_apply_nav": False,
+    "background_fit_mode": "fill",
+    "custom_background_video_path": "",
+    "background_video_loop": True,
+    "background_video_muted": True,
 }
 
+BACKGROUND_FIT_MODES = {"fill", "fit", "stretch", "tile", "center", "span"}
 PRESET_THEME_NAMES = {
     "crimson": "GX RED",
     "cyan": "CYAN",
@@ -90,6 +96,7 @@ PRESET_THEME_NAMES = {
 MAX_CUSTOM_THEMES = 10
 MAX_LOGO_BYTES = 5 * 1024 * 1024
 MAX_BACKGROUND_BYTES = 8 * 1024 * 1024
+MAX_BACKGROUND_VIDEO_BYTES = 512 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
 LOGO_MAX_EDGE = 512
 BACKGROUND_MAX_EDGE = 6000
@@ -105,6 +112,12 @@ CUSTOM_ASSET_TYPES = {
         "directory": CUSTOM_BACKGROUND_DIR,
         "extensions": {".png", ".jpg", ".jpeg", ".webp"},
         "max_bytes": MAX_BACKGROUND_BYTES,
+    },
+    "background_video": {
+        "config_key": "custom_background_video_path",
+        "directory": CUSTOM_BACKGROUND_DIR,
+        "extensions": {".mp4", ".webm"},
+        "max_bytes": MAX_BACKGROUND_VIDEO_BYTES,
     },
 }
 
@@ -645,6 +658,16 @@ class VelAPI:
             self._config["background_overlay_opacity"] = DEFAULT_CONFIG["background_overlay_opacity"]
         if not isinstance(self._config.get("background_apply_nav"), bool):
             self._config["background_apply_nav"] = False
+        if not isinstance(self._config.get("background_fit_mode"), str) or (
+            self._config["background_fit_mode"] not in BACKGROUND_FIT_MODES
+        ):
+            self._config["background_fit_mode"] = "fill"
+        for key in ("custom_background_video_path",):
+            if not isinstance(self._config.get(key), str):
+                self._config[key] = ""
+        for key in ("background_video_loop", "background_video_muted"):
+            if not isinstance(self._config.get(key), bool):
+                self._config[key] = DEFAULT_CONFIG[key]
         theme = self._config.get("theme")
         if not isinstance(theme, str) or (theme not in PRESET_THEME_NAMES and not any(
             theme == f"custom:{entry['name']}" for entry in self._config["custom_themes"]
@@ -662,6 +685,9 @@ class VelAPI:
         self._system_stats = None
         self._system_monitor_stop = threading.Event()
         self._system_monitor_thread = None
+        self._background_http_server = None
+        self._background_http_thread = None
+        self._background_http_token = secrets.token_urlsafe(32)
 
     def _attach_window(self, window):
         self._window = window
@@ -683,6 +709,119 @@ class VelAPI:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2)
         self._system_monitor_thread = None
+
+    def _start_background_http_server(self):
+        if self._background_http_server is not None:
+            return self._background_http_server
+        api = self
+        route = f"/background/{self._background_http_token}"
+
+        class BackgroundAssetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self._serve_background_video(send_body=True)
+
+            def do_HEAD(self):
+                self._serve_background_video(send_body=False)
+
+            def _serve_background_video(self, send_body):
+                if not hmac.compare_digest(self.path, route):
+                    self.send_error(404)
+                    return
+                response_started = False
+                with api._lock:
+                    relative_path = api._config.get("custom_background_video_path", "")
+                target = api._resolve_custom_asset("background_video", relative_path)
+                if target is None or not target.is_file():
+                    self.send_error(404)
+                    return
+                try:
+                    file_size = target.stat().st_size
+                    if file_size <= 0 or file_size > MAX_BACKGROUND_VIDEO_BYTES:
+                        self.send_error(404)
+                        return
+                    start, end = 0, file_size - 1
+                    status = 200
+                    range_header = self.headers.get("Range")
+                    if range_header:
+                        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+                        if not match:
+                            self.send_error(416)
+                            return
+                        first, last = match.groups()
+                        if len(first) > 20 or len(last) > 20:
+                            self.send_error(416)
+                            return
+                        if not first:
+                            suffix_length = int(last or 0)
+                            if suffix_length <= 0:
+                                self.send_error(416)
+                                return
+                            start = max(0, file_size - suffix_length)
+                        else:
+                            start = int(first)
+                            end = min(file_size - 1, int(last)) if last else file_size - 1
+                        if start >= file_size or end < start:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{file_size}")
+                            self.end_headers()
+                            return
+                        status = 206
+                    length = end - start + 1
+                    mime_type = "video/mp4" if target.suffix.lower() == ".mp4" else "video/webm"
+                    self.send_response(status)
+                    self.send_header("Content-Type", mime_type)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-store")
+                    if status == 206:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                    self.end_headers()
+                    response_started = True
+                    if send_body:
+                        with target.open("rb") as file_obj:
+                            file_obj.seek(start)
+                            remaining = length
+                            while remaining:
+                                chunk = file_obj.read(min(64 * 1024, remaining))
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                remaining -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except (OSError, ValueError) as e:
+                    print(f"[VEL VIDEO SERVER] Không thể phục vụ video nền: {e}")
+                    if not response_started:
+                        self.send_error(500)
+
+            def log_message(self, _format, *_args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BackgroundAssetHandler)
+        server.daemon_threads = True
+        self._background_http_server = server
+        self._background_http_thread = threading.Thread(
+            target=server.serve_forever,
+            name="VELBackgroundAssetServer",
+            daemon=True,
+        )
+        self._background_http_thread.start()
+        return server
+
+    def _stop_background_http_server(self):
+        server = self._background_http_server
+        if server is None:
+            return
+        server.shutdown()
+        server.server_close()
+        thread = self._background_http_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
+        self._background_http_server = None
+        self._background_http_thread = None
 
     def _monitor_system_stats(self):
         monitor = psutil
@@ -856,11 +995,17 @@ class VelAPI:
                 temporary.unlink()
             raise
 
+        old_video_reference = ""
         with self._lock:
             previous_reference = self._config.get(spec["config_key"], "")
             self._config[spec["config_key"]] = destination.relative_to(BASE_DIR).as_posix()
+            if kind == "background":
+                old_video_reference = self._config.get("custom_background_video_path", "")
+                self._config["custom_background_video_path"] = ""
             if not save_json(CONFIG_PATH, self._config):
                 self._config[spec["config_key"]] = previous_reference
+                if kind == "background":
+                    self._config["custom_background_video_path"] = old_video_reference
                 if destination.exists():
                     destination.unlink()
                 raise OSError("Không lưu được cấu hình ảnh tùy chỉnh")
@@ -871,6 +1016,12 @@ class VelAPI:
                 previous_path.unlink()
             except OSError as e:
                 print(f"[VEL IMAGE WARNING] Không xóa được asset cũ {previous_path.name}: {e}")
+        old_video_path = self._resolve_custom_asset("background_video", old_video_reference)
+        if old_video_path and old_video_path.exists():
+            try:
+                old_video_path.unlink()
+            except OSError as e:
+                print(f"[VEL VIDEO WARNING] Không xóa được video nền cũ: {e}")
         return destination
 
     def _clear_custom_asset_reference(self, kind: str, stale_reference: str):
@@ -913,6 +1064,19 @@ class VelAPI:
             return None
         return Path(selected[0])
 
+    def _select_video_file(self):
+        if self._window is None:
+            raise RuntimeError("Cửa sổ VEL chưa sẵn sàng để mở hộp thoại")
+        selected = self._window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            directory=str(BASE_DIR),
+            allow_multiple=False,
+            file_types=("MP4 videos (*.mp4)", "WebM videos (*.webm)"),
+        )
+        if not selected:
+            return None
+        return Path(selected[0])
+
     def log_error(self, token: str, message: str):
         if not self._authorized(token, "log_error"):
             return False
@@ -933,6 +1097,7 @@ class VelAPI:
             "theme", "quality", "cookie_browser", "sfx", "glow", "focus_mode",
             "overlay_btn", "overlay_pos", "performance_mode",
             "background_overlay_opacity", "background_apply_nav",
+            "background_video_loop", "background_video_muted",
         )
         with self._lock:
             for k in allowed:
@@ -957,9 +1122,30 @@ class VelAPI:
                         continue
                     if k == "background_apply_nav" and not isinstance(patch[k], bool):
                         continue
+                    if k in ("background_video_loop", "background_video_muted") and not isinstance(patch[k], bool):
+                        continue
                     self._config[k] = patch[k]
             save_json(CONFIG_PATH, self._config)
         print(f"[VEL] Config updated: {patch}")
+        return self._snapshot()
+
+    def set_background_fit_mode(self, token: str, mode: str):
+        if not self._authorized(token, "set_background_fit_mode"):
+            return self._snapshot()
+        if not isinstance(mode, str) or mode not in BACKGROUND_FIT_MODES:
+            print("[VEL SECURITY WARNING] Từ chối background_fit_mode không hợp lệ")
+            return self._snapshot()
+        persisted = True
+        with self._lock:
+            previous = self._config["background_fit_mode"]
+            self._config["background_fit_mode"] = mode
+            if not save_json(CONFIG_PATH, self._config):
+                self._config["background_fit_mode"] = previous
+                persisted = False
+        if not persisted:
+            self._toast("Không thể lưu chế độ hiển thị nền", "error")
+            return self._snapshot()
+        self._broadcast_state(force=True)
         return self._snapshot()
 
     def set_custom_logo(self, token: str):
@@ -1020,34 +1206,122 @@ class VelAPI:
         self._broadcast_state(force=True)
         return self._snapshot()
 
+    def set_background_video(self, token: str):
+        if not self._authorized(token, "set_background_video"):
+            return self._snapshot()
+        try:
+            source = self._select_video_file()
+            if source is None:
+                return self._snapshot()
+            source = source.resolve(strict=True)
+            extension = source.suffix.lower()
+            if extension not in CUSTOM_ASSET_TYPES["background_video"]["extensions"]:
+                raise ValueError("Chỉ chấp nhận video MP4 hoặc WebM")
+            file_size = source.stat().st_size
+            if file_size <= 0 or file_size > MAX_BACKGROUND_VIDEO_BYTES:
+                raise ValueError("Video nền phải có dung lượng từ 1 byte đến 512 MB")
+            with source.open("rb") as file_obj:
+                magic = file_obj.read(16)
+            is_mp4 = extension == ".mp4" and len(magic) >= 8 and magic[4:8] == b"ftyp"
+            is_webm = extension == ".webm" and magic.startswith(b"\x1a\x45\xdf\xa3")
+            if not (is_mp4 or is_webm):
+                raise ValueError("Đuôi tệp không khớp magic bytes của video")
+
+            spec = CUSTOM_ASSET_TYPES["background_video"]
+            spec["directory"].mkdir(parents=True, exist_ok=True)
+            destination = spec["directory"] / f"background_video_{secrets.token_hex(8)}{extension}"
+            temporary = destination.with_name(destination.name + ".tmp")
+            try:
+                with source.open("rb") as source_file, temporary.open("wb") as target_file:
+                    shutil.copyfileobj(source_file, target_file, length=1024 * 1024)
+                if temporary.stat().st_size != file_size:
+                    raise OSError("Video bị thay đổi trong lúc sao chép")
+                os.replace(temporary, destination)
+            except OSError:
+                if temporary.exists():
+                    temporary.unlink()
+                raise
+
+            with self._lock:
+                old_video_reference = self._config.get("custom_background_video_path", "")
+                old_image_reference = self._config.get("custom_background_path", "")
+                self._config["custom_background_video_path"] = destination.relative_to(BASE_DIR).as_posix()
+                self._config["custom_background_path"] = ""
+                if not save_json(CONFIG_PATH, self._config):
+                    self._config["custom_background_video_path"] = old_video_reference
+                    self._config["custom_background_path"] = old_image_reference
+                    destination.unlink(missing_ok=True)
+                    raise OSError("Không lưu được cấu hình video nền")
+        except (OSError, RuntimeError, ValueError) as e:
+            print(f"[VEL VIDEO ERROR] Không thể đặt video nền: {e}")
+            self._toast(f"Không thể đổi video nền: {e}", "error")
+            return self._snapshot()
+
+        old_video_path = self._resolve_custom_asset("background_video", old_video_reference)
+        old_image_path = self._resolve_custom_asset("background", old_image_reference)
+        for old_path in (old_video_path, old_image_path):
+            if old_path and old_path != destination and old_path.exists():
+                try:
+                    old_path.unlink()
+                except OSError as e:
+                    print(f"[VEL VIDEO WARNING] Không xóa được asset nền cũ {old_path.name}: {e}")
+        self._toast("Đã cập nhật video nền", "success")
+        self._broadcast_state(force=True)
+        return self._snapshot()
+
     def reset_background(self, token: str):
         if not self._authorized(token, "reset_background"):
             return self._snapshot()
-        spec = CUSTOM_ASSET_TYPES["background"]
         persisted = True
         with self._lock:
-            old_reference = self._config.get(spec["config_key"], "")
-            self._config[spec["config_key"]] = ""
+            old_image_reference = self._config.get("custom_background_path", "")
+            old_video_reference = self._config.get("custom_background_video_path", "")
+            self._config["custom_background_path"] = ""
+            self._config["custom_background_video_path"] = ""
             if not save_json(CONFIG_PATH, self._config):
-                self._config[spec["config_key"]] = old_reference
+                self._config["custom_background_path"] = old_image_reference
+                self._config["custom_background_video_path"] = old_video_reference
                 persisted = False
         if not persisted:
             self._toast("Không thể lưu cấu hình nền mặc định", "error")
             return self._snapshot()
-        old_path = self._resolve_custom_asset("background", old_reference)
-        if old_path and old_path.exists():
-            try:
-                old_path.unlink()
-            except OSError as e:
-                print(f"[VEL IMAGE WARNING] Không xóa được ảnh nền cũ: {e}")
+        old_paths = (
+            self._resolve_custom_asset("background", old_image_reference),
+            self._resolve_custom_asset("background_video", old_video_reference),
+        )
+        for old_path in old_paths:
+            if old_path and old_path.exists():
+                try:
+                    old_path.unlink()
+                except OSError as e:
+                    print(f"[VEL IMAGE WARNING] Không xóa được asset nền cũ {old_path.name}: {e}")
         self._toast("Đã khôi phục ảnh nền mặc định", "success")
         self._broadcast_state(force=True)
         return self._snapshot()
 
+    def get_background_video_url(self, token: str):
+        if not self._authorized(token, "get_background_video_url"):
+            return ""
+        with self._lock:
+            relative_path = self._config.get("custom_background_video_path", "")
+        if not relative_path:
+            return ""
+        target = self._resolve_custom_asset("background_video", relative_path)
+        try:
+            is_valid = target is not None and target.is_file() and 0 < target.stat().st_size <= MAX_BACKGROUND_VIDEO_BYTES
+        except OSError:
+            is_valid = False
+        if not is_valid:
+            print("[VEL VIDEO WARNING] Video nền không tồn tại hoặc không hợp lệ")
+            self._clear_custom_asset_reference("background_video", relative_path)
+            return ""
+        server = self._start_background_http_server()
+        return f"http://127.0.0.1:{server.server_port}/background/{self._background_http_token}"
+
     def get_custom_asset(self, token: str, kind: str):
         if not self._authorized(token, "get_custom_asset"):
             return ""
-        if not isinstance(kind, str) or kind not in CUSTOM_ASSET_TYPES:
+        if not isinstance(kind, str) or kind not in ("logo", "background"):
             print("[VEL SECURITY WARNING] Từ chối loại asset không hợp lệ")
             return ""
         spec = CUSTOM_ASSET_TYPES[kind]
@@ -1851,3 +2125,4 @@ if __name__ == "__main__":
         webview.start(private_mode=False, storage_path=str(PROFILE_DIR))
     finally:
         api._stop_system_monitor()
+        api._stop_background_http_server()

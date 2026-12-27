@@ -1,4 +1,5 @@
 import base64
+import urllib.request
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,7 @@ class CustomizationTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.logo_dir = self.root / "assets" / "custom_logo"
         self.background_dir = self.root / "assets" / "background"
+        self.video_dir = self.background_dir
         self.config_path = self.root / "vel_config.json"
         self.patches = [
             patch.object(main, "BASE_DIR", self.root),
@@ -44,6 +46,10 @@ class CustomizationTests(unittest.TestCase):
                     **main.CUSTOM_ASSET_TYPES["background"],
                     "directory": self.background_dir,
                 },
+                "background_video": {
+                    **main.CUSTOM_ASSET_TYPES["background_video"],
+                    "directory": self.video_dir,
+                },
             }),
         ]
         for item in self.patches:
@@ -52,6 +58,14 @@ class CustomizationTests(unittest.TestCase):
 
     def make_png(self, path, size=(1024, 256)):
         Image.new("RGBA", size, (50, 90, 160, 255)).save(path, format="PNG")
+        return path
+
+    def make_mp4(self, path):
+        path.write_bytes(bytes.fromhex("000000186674797069736f6d00000000") + b"test-video-data")
+        return path
+
+    def make_webm(self, path):
+        path.write_bytes(bytes.fromhex("1a45dfa3") + b"test-webm-data")
         return path
 
     def make_api(self, files=()):
@@ -185,6 +199,79 @@ class CustomizationTests(unittest.TestCase):
         })
         self.assertEqual(rejected["config"]["background_overlay_opacity"], 73)
         self.assertTrue(rejected["config"]["background_apply_nav"])
+        self.assertTrue(rejected["config"]["background_video_loop"])
+        self.assertTrue(rejected["config"]["background_video_muted"])
+
+        updated_video_settings = api.update_config(api._token, {
+            "background_video_loop": False,
+            "background_video_muted": False,
+        })
+        self.assertFalse(updated_video_settings["config"]["background_video_loop"])
+        self.assertFalse(updated_video_settings["config"]["background_video_muted"])
+
+    def test_background_fit_mode_uses_server_whitelist(self):
+        api = self.make_api()
+        for mode in ("fill", "fit", "stretch", "tile", "center", "span"):
+            state = api.set_background_fit_mode(api._token, mode)
+            self.assertEqual(state["config"]["background_fit_mode"], mode)
+
+        rejected = api.set_background_fit_mode(api._token, "url(javascript:alert(1))")
+        self.assertEqual(rejected["config"]["background_fit_mode"], "span")
+        unauthorized = api.set_background_fit_mode("invalid-token", "fill")
+        self.assertEqual(unauthorized["config"]["background_fit_mode"], "span")
+        patched = api.update_config(api._token, {"background_fit_mode": "url(javascript:alert(1))"})
+        self.assertEqual(patched["config"]["background_fit_mode"], "span")
+
+        with patch.object(main, "save_json", return_value=False):
+            unsaved = api.set_background_fit_mode(api._token, "fit")
+        self.assertEqual(unsaved["config"]["background_fit_mode"], "span")
+
+    def test_video_background_upload_and_range_server(self):
+        source = self.make_mp4(self.root / "wallpaper.mp4")
+        webm_source = self.make_webm(self.root / "wallpaper.webm")
+        api = self.make_api([source, webm_source])
+        self.addCleanup(api._stop_background_http_server)
+
+        rejected = api.get_background_video_url("invalid-token")
+        self.assertEqual(rejected, "")
+        self.assertEqual(api._window.dialog_calls, [])
+
+        state = api.set_background_video(api._token)
+        relative = state["config"]["custom_background_video_path"]
+        self.assertTrue(relative.startswith("assets/background/"))
+        self.assertTrue(relative.endswith(".mp4"))
+        self.assertEqual(state["config"]["custom_background_path"], "")
+        self.assertEqual(api._window.dialog_calls[0][1]["file_types"], ("MP4 videos (*.mp4)", "WebM videos (*.webm)"))
+
+        video_url = api.get_background_video_url(api._token)
+        request = urllib.request.Request(video_url, headers={"Range": "bytes=0-7"})
+        with urllib.request.urlopen(request) as response:
+            self.assertEqual(response.status, 206)
+            self.assertEqual(response.headers["Content-Range"], "bytes 0-7/31")
+            self.assertEqual(response.read(), source.read_bytes()[:8])
+
+        state = api.set_background_video(api._token)
+        webm_relative = state["config"]["custom_background_video_path"]
+        self.assertTrue(webm_relative.endswith(".webm"))
+        self.assertFalse((self.root / relative).exists())
+        webm_url = api.get_background_video_url(api._token)
+        with urllib.request.urlopen(webm_url) as response:
+            self.assertEqual(response.headers["Content-Type"], "video/webm")
+            self.assertEqual(response.read(), webm_source.read_bytes())
+
+        background_reset = api.reset_background(api._token)
+        self.assertEqual(background_reset["config"]["custom_background_video_path"], "")
+        self.assertFalse((self.root / webm_relative).exists())
+
+    def test_video_background_rejects_bad_magic_bytes(self):
+        source = self.root / "not-a-video.mp4"
+        source.write_bytes(b"not an mp4")
+        api = self.make_api([source])
+
+        state = api.set_background_video(api._token)
+
+        self.assertEqual(state["config"]["custom_background_video_path"], "")
+        self.assertEqual(list(self.video_dir.glob("*")), [])
 
     def test_svg_rejects_active_or_external_content(self):
         clean = b'<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>'

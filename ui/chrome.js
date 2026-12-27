@@ -19,6 +19,12 @@
       lime:    { name: 'LIME',   accent: '#39ff14', accent2: '#92ff7d', glow: 'rgba(57,255,20,0.42)', soft: 'rgba(57,255,20,0.18)', border: 'rgba(57,255,20,0.62)' }
     };
 
+    const BACKGROUND_FIT_MODES = ['fill', 'fit', 'stretch', 'tile', 'center', 'span'];
+
+    function safeBackgroundFitMode(value) {
+      return typeof value === 'string' && BACKGROUND_FIT_MODES.indexOf(value) !== -1 ? value : 'fill';
+    }
+
     function safeHexColor(value, fallback) {
       return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : fallback;
     }
@@ -133,7 +139,11 @@
         custom_background_path: '',
         custom_themes: [],
         background_overlay_opacity: 42,
-        background_apply_nav: false
+        background_apply_nav: false,
+        background_fit_mode: 'fill',
+        custom_background_video_path: '',
+        background_video_loop: true,
+        background_video_muted: true
       },
       tabs: [],
       active_tab_id: 'home',
@@ -245,6 +255,15 @@
       '.badge { position:absolute; top:2px; right:2px; min-width:15px; height:15px; padding:0 4px; border-radius:8px; background:var(--accent); color:#09090d; font-family:Consolas,monospace; font-size:9px; font-weight:800; display:none; align-items:center; justify-content:center; }',
       '.badge.show { display:flex; }',
       '.topbar { position:fixed; top:0; left:54px; right:0; height:46px; background:var(--bg-bar); border-bottom:1px solid var(--line); display:flex; align-items:center; gap:8px; padding:0 10px; z-index:9; transition:transform .18s ease; }',
+      ':host(.nav-bg-enabled) .sidebar,:host(.nav-bg-enabled) .topbar { background-image:linear-gradient(rgba(9,10,16,var(--nav-bg-overlay-opacity,.42)),rgba(9,10,16,var(--nav-bg-overlay-opacity,.42))),var(--custom-bg-image); background-color:var(--bg-bar); background-size:var(--nav-bg-size,cover); background-repeat:var(--nav-bg-repeat,no-repeat); background-position:center; transition:background-size .22s ease,background-position .22s ease,transform .18s ease; }',
+      ':host(.nav-video-enabled) .sidebar,:host(.nav-video-enabled) .topbar { background-image:none; background-color:rgba(9,10,16,var(--nav-bg-overlay-opacity,.42)); }',
+      '.nav-background-video { position:fixed; inset:0; z-index:0; width:100vw; height:100vh; pointer-events:none; clip-path:polygon(0 0,100% 0,100% 46px,54px 46px,54px 100%,0 100%); transition:opacity .16s ease,width .22s ease,height .22s ease; }',
+      '.nav-background-video.mode-change { opacity:.72; }',
+      '.nav-background-video.mode-fill,.nav-background-video.mode-tile,.nav-background-video.mode-span { object-fit:cover; }',
+      '.nav-background-video.mode-fit { object-fit:contain; }',
+      '.nav-background-video.mode-stretch { object-fit:fill; }',
+      '.nav-background-video.mode-center { inset:auto; top:50%; left:50%; width:auto; height:auto; max-width:none; max-height:none; transform:translate(-50%,-50%); }',
+      ':host(.focus-nav) .nav-background-video { clip-path:polygon(0 0,54px 0,54px 100%,0 100%); }',
       '.topbar::after { content:""; position:absolute; left:0; right:0; bottom:-1px; height:1px; background:linear-gradient(90deg,var(--accent),var(--soft) 45%,transparent); }',
       '.topbar.hidden { transform:translateY(-105%); }',
       '.nav-group { display:flex; align-items:center; gap:3px; flex-shrink:0; }',
@@ -387,14 +406,24 @@
       '@media (prefers-reduced-motion:reduce) { .sidebar::after,.dl-cta:hover::after,.btn-mini:hover::after,.pk-dl-btn:hover::after { animation:none; } }'
     ].join('\n');
     shadow.appendChild(style);
+    const navVideoBackground = document.createElement('video');
+    navVideoBackground.className = 'nav-background-video';
+    navVideoBackground.autoplay = true;
+    navVideoBackground.playsInline = true;
+    navVideoBackground.setAttribute('aria-hidden', 'true');
+    navVideoBackground.muted = true;
+    shadow.appendChild(navVideoBackground);
 
     // ---- Sidebar ----
     const btnLogo = el('button', { className: 'logo-btn', title: 'VEL Deck (Trang chủ)', onclick: () => go('vel://home') }, [ICONS.logo()]);
     const requestedAssetPaths = { logo: null, background: null };
-    const customAssetData = { logo: '', background: '' };
+    const customAssetData = { logo: '', background: '', video: '' };
+    let lastNavBackgroundFitMode = null;
 
     function applyCustomAssets(cfg) {
       const config = cfg || state.config || {};
+      const fitMode = safeBackgroundFitMode(config.background_fit_mode);
+      const fitModeChanged = lastNavBackgroundFitMode !== null && lastNavBackgroundFitMode !== fitMode;
       const currentLogo = btnLogo.querySelector('.custom-logo');
       if (customAssetData.logo) {
         if (!currentLogo || currentLogo.getAttribute('src') !== customAssetData.logo) {
@@ -413,30 +442,76 @@
         btnLogo.replaceChildren(ICONS.logo());
       }
 
-      const navBackgroundEnabled = !!config.background_apply_nav && !!customAssetData.background;
+      const navBackgroundEnabled = !!config.background_apply_nav
+        && (!!customAssetData.background || !!customAssetData.video);
+      const navVideoEnabled = navBackgroundEnabled && !!customAssetData.video;
       host.classList.toggle('nav-bg-enabled', navBackgroundEnabled);
-      if (navBackgroundEnabled) {
+      host.classList.toggle('nav-video-enabled', navVideoEnabled);
+      host.classList.toggle('focus-nav', !!config.focus_mode);
+      navVideoBackground.classList.remove('mode-fill', 'mode-fit', 'mode-stretch', 'mode-tile', 'mode-center', 'mode-span');
+      navVideoBackground.classList.add('mode-' + fitMode);
+      if (navVideoEnabled) {
+        host.style.removeProperty('--custom-bg-image');
+        const opacity = Number.isInteger(config.background_overlay_opacity)
+          ? Math.max(0, Math.min(100, config.background_overlay_opacity))
+          : 42;
+        host.style.setProperty('--nav-bg-overlay-opacity', String(opacity / 100));
+        navVideoBackground.loop = config.background_video_loop !== false;
+        navVideoBackground.muted = config.background_video_muted !== false;
+        if (navVideoBackground.src !== customAssetData.video) {
+          navVideoBackground.src = customAssetData.video;
+        }
+        if (fitModeChanged) {
+          navVideoBackground.classList.add('mode-change');
+          requestAnimationFrame(() => requestAnimationFrame(() => navVideoBackground.classList.remove('mode-change')));
+        }
+        const playResult = navVideoBackground.play();
+        if (playResult && typeof playResult.catch === 'function') {
+          playResult.catch(error => console.warn('[VEL CHROME] Không phát được video nền thanh điều hướng:', error));
+        }
+      } else if (navVideoBackground.hasAttribute('src')) {
+        navVideoBackground.pause();
+        navVideoBackground.removeAttribute('src');
+        navVideoBackground.load();
+      }
+      if (navBackgroundEnabled && !navVideoEnabled) {
         host.style.setProperty('--custom-bg-image', 'url("' + customAssetData.background + '")');
         const opacity = Number.isInteger(config.background_overlay_opacity)
           ? Math.max(0, Math.min(100, config.background_overlay_opacity))
           : 42;
         host.style.setProperty('--nav-bg-overlay-opacity', String(opacity / 100));
+        host.style.setProperty('--nav-bg-size', fitMode === 'fit' ? 'contain'
+          : fitMode === 'stretch' ? '100% 100%'
+          : (fitMode === 'tile' || fitMode === 'center') ? 'auto'
+          : 'cover');
+        host.style.setProperty('--nav-bg-repeat', fitMode === 'tile' ? 'repeat' : 'no-repeat');
       } else {
-        host.style.removeProperty('--custom-bg-image');
-        host.style.removeProperty('--nav-bg-overlay-opacity');
+        if (!navVideoEnabled) host.style.removeProperty('--custom-bg-image');
+        if (!navBackgroundEnabled) {
+          host.style.removeProperty('--nav-bg-size');
+          host.style.removeProperty('--nav-bg-repeat');
+          host.style.removeProperty('--nav-bg-overlay-opacity');
+        }
       }
       customLogoStatus.textContent = config.custom_logo_path
         ? 'Đang dùng logo tùy chỉnh'
         : 'Đang dùng logo chữ V mặc định';
-      customBackgroundStatus.textContent = config.custom_background_path
-        ? 'Đang dùng ảnh nền tùy chỉnh trên VEL DECK'
-        : 'Đang dùng nền mặc định';
+      customBackgroundStatus.textContent = config.custom_background_video_path
+        ? 'Đang dùng video nền MP4/WebM trên VEL DECK'
+        : config.custom_background_path
+          ? 'Đang dùng ảnh nền tùy chỉnh trên VEL DECK'
+          : 'Đang dùng nền mặc định';
+      lastNavBackgroundFitMode = fitMode;
     }
 
     function syncCustomAssets(cfg) {
       const config = cfg || state.config || {};
       const logoPath = config.custom_logo_path || '';
-      const backgroundPath = config.background_apply_nav ? (config.custom_background_path || '') : '';
+      const backgroundType = config.custom_background_video_path ? 'video' : 'image';
+      const backgroundPath = config.background_apply_nav
+        ? (backgroundType === 'video' ? config.custom_background_video_path : config.custom_background_path) || ''
+        : '';
+      const backgroundKey = backgroundPath ? backgroundType + ':' + backgroundPath : '';
       if (requestedAssetPaths.logo !== logoPath) {
         requestedAssetPaths.logo = logoPath;
         customAssetData.logo = '';
@@ -448,10 +523,20 @@
           }));
         }
       }
-      if (requestedAssetPaths.background !== backgroundPath) {
-        requestedAssetPaths.background = backgroundPath;
+      if (requestedAssetPaths.background !== backgroundKey) {
+        requestedAssetPaths.background = backgroundKey;
         customAssetData.background = '';
-        if (backgroundPath) {
+        customAssetData.video = '';
+        navVideoBackground.pause();
+        navVideoBackground.removeAttribute('src');
+        navVideoBackground.load();
+        if (backgroundPath && backgroundType === 'video') {
+          withApi(api => api.get_background_video_url().then(url => {
+            if ((state.config || {}).custom_background_video_path !== backgroundPath) return;
+            customAssetData.video = typeof url === 'string' ? url : '';
+            applyCustomAssets(state.config);
+          }));
+        } else if (backgroundPath) {
           withApi(api => api.get_custom_asset('background').then(data => {
             if ((state.config || {}).custom_background_path !== backgroundPath) return;
             customAssetData.background = typeof data === 'string' ? data : '';
@@ -663,6 +748,10 @@
     });
 
     const customBackgroundStatus = el('span', { className: 'setting-status' });
+    const backgroundVideoInfo = el('span', {
+      className: 'setting-status',
+      text: 'MP4/WebM · tối đa 512 MB · tự phát; lặp và tắt tiếng mặc định bật'
+    });
     const btnChooseBackground = el('button', {
       className: 'btn-ghost',
       text: 'CHỌN ẢNH NỀN MỚI',
@@ -673,6 +762,36 @@
       text: 'KHÔI PHỤC MẶC ĐỊNH',
       onclick: () => withApi(api => api.reset_background())
     });
+    const btnChooseBackgroundVideo = el('button', {
+      className: 'btn-ghost',
+      text: 'CHỌN VIDEO NỀN',
+      onclick: () => withApi(api => api.set_background_video())
+    });
+    const backgroundFitSelect = el('select', {
+      onchange: () => {
+        const mode = safeBackgroundFitMode(backgroundFitSelect.value);
+        if (mode !== backgroundFitSelect.value) {
+          backgroundFitSelect.value = safeBackgroundFitMode(state.config.background_fit_mode);
+          showToast({ message: 'Chế độ hiển thị nền không hợp lệ', kind: 'warn' });
+          return;
+        }
+        state.config = Object.assign({}, state.config, { background_fit_mode: mode });
+        applyTheme(state.config);
+        applyCustomAssets(state.config);
+        if (typeof homeSync === 'function') homeSync(state);
+        withApi(api => api.set_background_fit_mode(mode));
+        if (mode === 'tile' && state.config.custom_background_video_path) {
+          showToast({ message: 'Tile chỉ áp dụng cho ảnh; video dùng Fill', kind: 'info' });
+        }
+      }
+    }, [
+      ['fill', 'Fill (Lấp đầy)'],
+      ['fit', 'Fit (Vừa khít)'],
+      ['stretch', 'Stretch (Kéo giãn)'],
+      ['tile', 'Tile (Xếp lát)'],
+      ['center', 'Center (Căn giữa)'],
+      ['span', 'Span (Trải dài)']
+    ].map(pair => el('option', { value: pair[0], text: pair[1] })));
     const backgroundOverlaySlider = el('input', { type: 'range', min: '0', max: '100', step: '1' });
     const backgroundOverlayValue = el('span', { className: 'setting-status' });
     backgroundOverlaySlider.addEventListener('input', () => {
@@ -684,6 +803,14 @@
     const togBackgroundNav = el('div', {
       className: 'toggle',
       onclick: () => patchConfig({ background_apply_nav: !state.config.background_apply_nav })
+    });
+    const togBackgroundVideoLoop = el('div', {
+      className: 'toggle',
+      onclick: () => patchConfig({ background_video_loop: !state.config.background_video_loop })
+    });
+    const togBackgroundVideoMuted = el('div', {
+      className: 'toggle',
+      onclick: () => patchConfig({ background_video_muted: !state.config.background_video_muted })
     });
 
     const selCookie = el('select', { onchange: () => patchConfig({ cookie_browser: selCookie.value }) }, [
@@ -768,12 +895,17 @@
         el('div', { className: 'sec-lbl' }, [el('span', { text: 'ẢNH NỀN' })]),
         el('div', { className: 'file-setting' }, [
           customBackgroundStatus,
-          el('div', { className: 'file-action-row' }, [btnChooseBackground, btnResetBackground]),
+          backgroundVideoInfo,
+          el('div', { className: 'file-action-row' }, [btnChooseBackground, btnChooseBackgroundVideo, btnResetBackground]),
+          el('div', { className: 'setting-row' }, [el('span', { text: 'Cách hiển thị nền' }), backgroundFitSelect]),
+          el('span', { className: 'setting-status', text: 'Tile chỉ áp dụng cho ảnh; video tự dùng Fill. Span được tối giản cho một cửa sổ.' }),
           el('div', { className: 'setting-row' }, [
             el('span', { text: 'Độ tối overlay' }),
             el('div', { className: 'range-setting' }, [backgroundOverlaySlider, backgroundOverlayValue])
           ]),
-          el('div', { className: 'setting-row' }, [el('span', { text: 'Áp dụng cho thanh điều hướng' }), togBackgroundNav])
+          el('div', { className: 'setting-row' }, [el('span', { text: 'Áp dụng cho thanh điều hướng' }), togBackgroundNav]),
+          el('div', { className: 'setting-row' }, [el('span', { text: 'Lặp lại video nền' }), togBackgroundVideoLoop]),
+          el('div', { className: 'setting-row' }, [el('span', { text: 'Tắt tiếng video nền' }), togBackgroundVideoMuted])
         ]),
         el('div', { className: 'sec-lbl' }, [el('span', { text: 'CHẾ ĐỘ HIỆU NĂNG' })]),
         el('div', { className: 'setting-row' }, [el('span', { text: 'Mức hiệu ứng giao diện' }), selPerformanceMode]),
@@ -1567,6 +1699,9 @@
       backgroundOverlaySlider.value = String(overlayOpacity);
       backgroundOverlayValue.textContent = overlayOpacity + '%';
       togBackgroundNav.classList.toggle('on', !!(cfg && cfg.background_apply_nav));
+      backgroundFitSelect.value = safeBackgroundFitMode(cfg && cfg.background_fit_mode);
+      togBackgroundVideoLoop.classList.toggle('on', !cfg || cfg.background_video_loop !== false);
+      togBackgroundVideoMuted.classList.toggle('on', !cfg || cfg.background_video_muted !== false);
       setMediaDetection(!cfg || cfg.overlay_btn !== false);
     }
 

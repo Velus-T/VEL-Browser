@@ -40,10 +40,34 @@
   .bg-photo {
     position: fixed; inset: 0; z-index: 0; pointer-events: none;
     background-position: center; background-size: cover; background-repeat: no-repeat;
+    overflow: hidden;
+    transition: background-size 0.22s ease, background-position 0.22s ease;
   }
   .bg-photo::after {
     content: ""; position: absolute; inset: 0;
     background: rgba(0,0,0,var(--background-overlay-opacity, 0.42));
+    z-index: 1;
+  }
+  .bg-video {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    transition: opacity 0.16s ease, width 0.22s ease, height 0.22s ease;
+  }
+  .bg-video.mode-change { opacity: 0.72; }
+  body[data-background-fit="fill"] .bg-photo { background-size: cover; background-repeat: no-repeat; }
+  body[data-background-fit="fit"] .bg-photo { background-size: contain; background-repeat: no-repeat; }
+  body[data-background-fit="stretch"] .bg-photo { background-size: 100% 100%; background-repeat: no-repeat; }
+  body[data-background-fit="tile"] .bg-photo { background-size: auto; background-repeat: repeat; }
+  body[data-background-fit="center"] .bg-photo { background-size: auto; background-repeat: no-repeat; }
+  /* VEL chỉ có một cửa sổ; Span gần tương đương Fill, không tạo canvas đa màn hình. */
+  body[data-background-fit="span"] .bg-photo { background-size: cover; background-repeat: no-repeat; }
+  body[data-background-fit="fill"] .bg-video,
+  body[data-background-fit="span"] .bg-video,
+  body[data-background-fit="tile"] .bg-video { object-fit: cover; }
+  body[data-background-fit="fit"] .bg-video { object-fit: contain; }
+  body[data-background-fit="stretch"] .bg-video { object-fit: fill; }
+  body[data-background-fit="center"] .bg-video {
+    inset: auto; top: 50%; left: 50%; width: auto; height: auto;
+    max-width: none; max-height: none; transform: translate(-50%, -50%);
   }
   body.has-custom-background .bg-grid { display: none; }
   .bg-aura {
@@ -573,9 +597,15 @@
   const brandEmblem = document.querySelector('.brand-emblem');
   const defaultBrandLogo = brandEmblem.firstElementChild.cloneNode(true);
   const customBackground = document.getElementById('custom-background');
-  const homeAssetPaths = { logo: null, background: null };
-  const homeAssetData = { logo: '', background: '' };
+  const homeAssetPaths = { logo: null, background: null, video: null };
+  const homeAssetData = { logo: '', background: '', video: '' };
   let latestHomeConfig = {};
+  let lastBackgroundFitMode = null;
+  const BACKGROUND_FIT_MODES = new Set(['fill', 'fit', 'stretch', 'tile', 'center', 'span']);
+
+  function safeBackgroundFitMode(value) {
+    return typeof value === 'string' && BACKGROUND_FIT_MODES.has(value) ? value : 'fill';
+  }
 
   function applyHomeAssets(config) {
     const currentLogo = brandEmblem.querySelector('img.custom-logo');
@@ -595,21 +625,57 @@
       brandEmblem.replaceChildren(defaultBrandLogo.cloneNode(true));
     }
 
-    const hasBackground = !!homeAssetData.background;
+    const fitMode = safeBackgroundFitMode(config && config.background_fit_mode);
+    const fitModeChanged = lastBackgroundFitMode !== null && lastBackgroundFitMode !== fitMode;
+    document.body.dataset.backgroundFit = fitMode;
+    const hasVideo = !!homeAssetData.video;
+    let video = customBackground.querySelector('video.bg-video');
+    if (hasVideo) {
+      customBackground.style.backgroundImage = 'none';
+      if (!video || video.src !== homeAssetData.video) {
+        video = document.createElement('video');
+        video.className = 'bg-video';
+        video.autoplay = true;
+        video.playsInline = true;
+        video.setAttribute('aria-hidden', 'true');
+        video.addEventListener('error', () => {
+          console.warn('[VEL HOME] Không phát được video nền; dùng nền mặc định.');
+          homeAssetData.video = '';
+          applyHomeAssets(latestHomeConfig);
+        }, { once: true });
+        video.src = homeAssetData.video;
+        customBackground.replaceChildren(video);
+      }
+      if (fitModeChanged) {
+        video.classList.add('mode-change');
+        requestAnimationFrame(() => requestAnimationFrame(() => video.classList.remove('mode-change')));
+      }
+      video.loop = config.background_video_loop !== false;
+      video.muted = config.background_video_muted !== false;
+      const playResult = video.play();
+      if (playResult && typeof playResult.catch === 'function') {
+        playResult.catch(error => console.warn('[VEL HOME] Autoplay video nền bị chặn:', error));
+      }
+    } else {
+      if (video) customBackground.replaceChildren();
+      customBackground.style.backgroundImage = homeAssetData.background
+        ? 'url("' + homeAssetData.background + '")'
+        : 'none';
+    }
+    const hasBackground = hasVideo || !!homeAssetData.background;
     document.body.classList.toggle('has-custom-background', hasBackground);
-    customBackground.style.backgroundImage = hasBackground
-      ? 'url("' + homeAssetData.background + '")'
-      : 'none';
     const opacity = Number.isInteger(config && config.background_overlay_opacity)
       ? Math.max(0, Math.min(100, config.background_overlay_opacity))
       : 42;
     customBackground.style.setProperty('--background-overlay-opacity', String(opacity / 100));
+    lastBackgroundFitMode = fitMode;
   }
 
   function syncHomeAssets(config) {
     latestHomeConfig = config || {};
     const logoPath = latestHomeConfig.custom_logo_path || '';
     const backgroundPath = latestHomeConfig.custom_background_path || '';
+    const videoPath = latestHomeConfig.custom_background_video_path || '';
     if (homeAssetPaths.logo !== logoPath) {
       homeAssetPaths.logo = logoPath;
       homeAssetData.logo = '';
@@ -628,6 +694,17 @@
         withApi(api => api.get_custom_asset('background').then(data => {
           if (latestHomeConfig.custom_background_path !== backgroundPath) return;
           homeAssetData.background = typeof data === 'string' ? data : '';
+          applyHomeAssets(latestHomeConfig);
+        }));
+      }
+    }
+    if (homeAssetPaths.video !== videoPath) {
+      homeAssetPaths.video = videoPath;
+      homeAssetData.video = '';
+      if (videoPath) {
+        withApi(api => api.get_background_video_url().then(url => {
+          if (latestHomeConfig.custom_background_video_path !== videoPath) return;
+          homeAssetData.video = typeof url === 'string' ? url : '';
           applyHomeAssets(latestHomeConfig);
         }));
       }
