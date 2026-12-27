@@ -193,6 +193,11 @@ class CustomizationTests(unittest.TestCase):
             main._sanitize_svg(b'<svg onload="alert(1)"></svg>')
         with self.assertRaises(ValueError):
             main._sanitize_svg(b'<svg><image href="https://example.com/a.png"/></svg>')
+        with self.assertRaises(ValueError):
+            main._sanitize_svg(
+                b'<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///C:/Windows/win.ini">]>'
+                b'<svg xmlns="http://www.w3.org/2000/svg">&xxe;</svg>'
+            )
 
 
 if __name__ == "__main__":

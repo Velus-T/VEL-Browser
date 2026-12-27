@@ -1,3 +1,4 @@
 pywebview
 psutil
 Pillow
+defusedxml

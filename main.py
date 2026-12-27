@@ -20,6 +20,9 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlencode, urlparse, urlunparse
 
 import webview
+from defusedxml import ElementTree as SafeET
+from defusedxml.common import DefusedXmlException
+
 try:
     import psutil
 except (ImportError, OSError) as e:
@@ -229,8 +232,13 @@ def _sanitize_svg(data: bytes):
     if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
         raise ValueError("SVG không được chứa DTD hoặc entity")
     try:
-        root = ET.fromstring(text)
-    except ET.ParseError as e:
+        root = SafeET.fromstring(
+            text,
+            forbid_dtd=True,
+            forbid_entities=True,
+            forbid_external=True,
+        )
+    except (ET.ParseError, DefusedXmlException) as e:
         raise ValueError("Nội dung SVG không hợp lệ") from e
     if root.tag.rsplit("}", 1)[-1].lower() != "svg":
         raise ValueError("Tệp không có phần tử gốc SVG")
