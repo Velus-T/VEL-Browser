@@ -19,7 +19,27 @@
     --muted: #8b90a7;
   }
 
-  * { box-sizing: border-box; margin: 0; padding: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-user-select: none; user-select: none; }
+  input:not([type]), input[type="text"], input[type="search"], input[type="url"], input[type="email"],
+  input[type="password"], input[type="tel"], input[type="number"], textarea, [contenteditable="true"] {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  html {
+    scrollbar-color: var(--accent) transparent;
+    scrollbar-width: thin;
+  }
+  html::-webkit-scrollbar, body::-webkit-scrollbar { width: 7px; height: 7px; }
+  html::-webkit-scrollbar-track, body::-webkit-scrollbar-track,
+  html::-webkit-scrollbar-corner, body::-webkit-scrollbar-corner { background: transparent; }
+  html::-webkit-scrollbar-thumb, body::-webkit-scrollbar-thumb {
+    background: linear-gradient(180deg, var(--accent2), var(--accent));
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background-clip: padding-box;
+    min-height: 30px;
+  }
+  html::-webkit-scrollbar-thumb:hover, body::-webkit-scrollbar-thumb:hover { background: var(--accent2); }
 
   body {
     font-family: 'Bahnschrift', 'Segoe UI', sans-serif;
