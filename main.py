@@ -772,8 +772,6 @@ class VelAPI:
                     self.send_header("Content-Type", mime_type)
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Length", str(length))
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.send_header("Cache-Control", "no-store")
                     if status == 206:
@@ -822,6 +820,12 @@ class VelAPI:
             thread.join(timeout=2)
         self._background_http_server = None
         self._background_http_thread = None
+
+    def _stop_background_http_server_if_unused(self):
+        with self._lock:
+            has_video = bool(self._config.get("custom_background_video_path"))
+        if not has_video:
+            self._stop_background_http_server()
 
     def _monitor_system_stats(self):
         monitor = psutil
@@ -1022,6 +1026,8 @@ class VelAPI:
                 old_video_path.unlink()
             except OSError as e:
                 print(f"[VEL VIDEO WARNING] Không xóa được video nền cũ: {e}")
+        if kind == "background":
+            self._stop_background_http_server_if_unused()
         return destination
 
     def _clear_custom_asset_reference(self, kind: str, stale_reference: str):
@@ -1295,6 +1301,7 @@ class VelAPI:
                     old_path.unlink()
                 except OSError as e:
                     print(f"[VEL IMAGE WARNING] Không xóa được asset nền cũ {old_path.name}: {e}")
+        self._stop_background_http_server_if_unused()
         self._toast("Đã khôi phục ảnh nền mặc định", "success")
         self._broadcast_state(force=True)
         return self._snapshot()

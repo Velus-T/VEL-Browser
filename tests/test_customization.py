@@ -142,6 +142,20 @@ class CustomizationTests(unittest.TestCase):
         self.assertEqual(reset_state["config"]["custom_background_path"], "")
         self.assertFalse(saved_path.exists())
 
+    def test_selecting_static_background_stops_unused_video_server(self):
+        video = self.make_mp4(self.root / "wallpaper.mp4")
+        image = self.make_png(self.root / "wallpaper.png")
+        api = self.make_api([video, image])
+
+        api.set_background_video(api._token)
+        api.get_background_video_url(api._token)
+        self.assertIsNotNone(api._background_http_server)
+
+        state = api.set_background_image(api._token)
+
+        self.assertEqual(state["config"]["custom_background_video_path"], "")
+        self.assertIsNone(api._background_http_server)
+
     def test_custom_theme_validates_colors_names_and_deletion(self):
         api = self.make_api()
 
@@ -248,6 +262,8 @@ class CustomizationTests(unittest.TestCase):
         with urllib.request.urlopen(request) as response:
             self.assertEqual(response.status, 206)
             self.assertEqual(response.headers["Content-Range"], "bytes 0-7/31")
+            self.assertIsNone(response.headers.get("Access-Control-Allow-Origin"))
+            self.assertIsNone(response.headers.get("Cross-Origin-Resource-Policy"))
             self.assertEqual(response.read(), source.read_bytes()[:8])
 
         state = api.set_background_video(api._token)
@@ -257,11 +273,14 @@ class CustomizationTests(unittest.TestCase):
         webm_url = api.get_background_video_url(api._token)
         with urllib.request.urlopen(webm_url) as response:
             self.assertEqual(response.headers["Content-Type"], "video/webm")
+            self.assertIsNone(response.headers.get("Access-Control-Allow-Origin"))
+            self.assertIsNone(response.headers.get("Cross-Origin-Resource-Policy"))
             self.assertEqual(response.read(), webm_source.read_bytes())
 
         background_reset = api.reset_background(api._token)
         self.assertEqual(background_reset["config"]["custom_background_video_path"], "")
         self.assertFalse((self.root / webm_relative).exists())
+        self.assertIsNone(api._background_http_server)
 
     def test_video_background_rejects_bad_magic_bytes(self):
         source = self.root / "not-a-video.mp4"
