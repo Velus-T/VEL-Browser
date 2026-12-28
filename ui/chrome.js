@@ -1723,7 +1723,8 @@
       tabStrip.replaceChildren();
       (state.tabs || []).forEach(tab => {
         const nodes = [el('span', { className: 'tab-title', text: tab.title || 'Tab' })];
-        if (!tab.pinned) {
+        const isPinnedHomeTab = tab.id === 'home' && tab.pinned === true;
+        if (!isPinnedHomeTab) {
           nodes.push(el('span', {
             className: 'tab-x',
             text: '×',

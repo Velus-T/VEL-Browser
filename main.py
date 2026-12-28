@@ -1489,7 +1489,9 @@ class VelAPI:
                 load_target = "vel://home"
             else:
                 idx = next((i for i, t in enumerate(self._tabs) if t["id"] == tab_id), -1)
-                if idx == -1 or self._tabs[idx].get("pinned"):
+                if idx == -1:
+                    return self._snapshot()
+                if self._tabs[idx].get("id") == "home" and self._tabs[idx].get("pinned") is True:
                     return self._snapshot()
                 was_active = self._tabs[idx]["id"] == self._active_tab_id
                 self._tabs.pop(idx)
