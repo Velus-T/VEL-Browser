@@ -1,5 +1,6 @@
 import base64
 import binascii
+import ctypes
 import http.cookiejar
 import hmac
 import http.server
@@ -644,6 +645,8 @@ class VelAPI:
         self._window = None
         self._token = secrets.token_hex(32)
         self._lock = threading.Lock()
+        self._window_state_lock = threading.Lock()
+        self._window_is_maximized = False
         loaded_config = load_json(CONFIG_PATH, {})
         if not isinstance(loaded_config, dict):
             loaded_config = {}
@@ -688,9 +691,209 @@ class VelAPI:
         self._background_http_server = None
         self._background_http_thread = None
         self._background_http_token = secrets.token_urlsafe(32)
+        self._drag_fallback_lock = threading.Lock()
+        self._drag_fallback_stop = threading.Event()
+        self._drag_fallback_stop.set()
+        self._drag_fallback_thread = None
+        self._drag_location_update_pending = False
 
     def _attach_window(self, window):
         self._window = window
+
+    def _on_window_maximized(self, *_args):
+        with self._window_state_lock:
+            self._window_is_maximized = True
+        if self._window is not None:
+            _set_win32_frameless_padding(self._window, enabled=False)
+
+    def _on_window_restored(self, *_args):
+        with self._window_state_lock:
+            self._window_is_maximized = False
+        if self._window is not None:
+            _set_win32_frameless_padding(self._window, enabled=True)
+
+    def minimize_window(self, token: str):
+        if not self._authorized(token, "minimize_window"):
+            return False
+        if self._window is None:
+            print("[VEL WINDOW WARNING] Không thể thu nhỏ trước khi cửa sổ được tạo")
+            return False
+        self._window.minimize()
+        return True
+
+    def toggle_window_state(self, token: str):
+        if not self._authorized(token, "toggle_window_state"):
+            return False
+        if self._window is None:
+            print("[VEL WINDOW WARNING] Không thể đổi trạng thái trước khi cửa sổ được tạo")
+            return False
+        with self._window_state_lock:
+            maximize = not self._window_is_maximized
+        if maximize:
+            self._window.maximize()
+        else:
+            self._window.restore()
+        with self._window_state_lock:
+            self._window_is_maximized = maximize
+        return True
+
+    def close_window(self, token: str):
+        if not self._authorized(token, "close_window"):
+            return False
+        if self._window is None:
+            print("[VEL WINDOW WARNING] Không thể đóng trước khi cửa sổ được tạo")
+            return False
+        self._stop_window_drag_fallback()
+        self._window.destroy()
+        return True
+
+    def begin_window_drag(self, token: str):
+        if not self._authorized(token, "begin_window_drag"):
+            return False
+        if sys.platform != "win32" or self._window is None or not self._window.frameless:
+            print("[VEL WINDOW WARNING] Không thể kéo cửa sổ ở trạng thái hiện tại")
+            return False
+
+        print("[VEL WINDOW] begin_window_drag được gọi")
+        form = self._window.native
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        release_capture = user32.ReleaseCapture
+        release_capture.argtypes = ()
+        release_capture.restype = ctypes.c_int
+        get_cursor_pos = user32.GetCursorPos
+        get_cursor_pos.argtypes = (ctypes.POINTER(_Win32Point),)
+        get_cursor_pos.restype = ctypes.c_int
+        get_async_key_state = user32.GetAsyncKeyState
+        get_async_key_state.argtypes = (ctypes.c_int,)
+        get_async_key_state.restype = ctypes.c_short
+        is_zoomed = user32.IsZoomed
+        is_zoomed.argtypes = (ctypes.c_void_p,)
+        is_zoomed.restype = ctypes.c_int
+        send_message = user32.SendMessageW
+        send_message.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        )
+        send_message.restype = ctypes.c_ssize_t
+
+        def start_native_drag():
+            try:
+                hwnd = int(form.Handle.ToInt64())
+                point = _Win32Point()
+                if not get_cursor_pos(ctypes.byref(point)):
+                    print("[VEL WINDOW WARNING] GetCursorPos thất bại khi bắt đầu kéo cửa sổ")
+                    return
+
+                button_state = get_async_key_state(0x01)
+                if not button_state & 0x8000:
+                    print(
+                        "[VEL WINDOW] Bỏ qua kéo cửa sổ vì nút chuột trái đã được nhả; "
+                        f"GetAsyncKeyState=0x{button_state & 0xFFFF:04X}"
+                    )
+                    return
+
+                start_location = form.Location
+                released = release_capture()
+                packed_point = _win32_pack_screen_point(point.x, point.y)
+                result = send_message(hwnd, 0x00A1, 2, packed_point)
+                button_state_after = get_async_key_state(0x01)
+                still_pressed = bool(button_state_after & 0x8000)
+                print(
+                    "[VEL WINDOW] begin_window_drag: "
+                    f"ReleaseCapture={released}, "
+                    f"GetAsyncKeyState(before)=0x{button_state & 0xFFFF:04X}, "
+                    f"GetAsyncKeyState(after)=0x{button_state_after & 0xFFFF:04X}, "
+                    f"SendMessageW={result}"
+                )
+
+                if still_pressed:
+                    if is_zoomed(hwnd):
+                        print("[VEL WINDOW] Bỏ qua fallback kéo vì cửa sổ vẫn đang maximize")
+                        return
+                    self._start_window_drag_fallback(
+                        form,
+                        user32,
+                        (point.x, point.y),
+                        (start_location.X, start_location.Y),
+                    )
+            except Exception as e:
+                print(f"[VEL WINDOW WARNING] Không khởi chạy được kéo cửa sổ native: {e}")
+
+        try:
+            from System import Action
+
+            form.BeginInvoke(Action(start_native_drag))
+        except Exception as e:
+            print(f"[VEL WINDOW WARNING] Không gửi được thao tác kéo tới UI thread: {e}")
+            return False
+        return True
+
+    def _start_window_drag_fallback(self, form, user32, origin_cursor, origin_location):
+        with self._drag_fallback_lock:
+            if self._drag_fallback_thread is not None and self._drag_fallback_thread.is_alive():
+                print("[VEL WINDOW] Bỏ qua fallback kéo trùng lặp")
+                return
+            stop_event = threading.Event()
+            self._drag_fallback_stop = stop_event
+
+            def move_window():
+                try:
+                    from System import Action
+                    import System.Drawing as Drawing
+
+                    get_cursor_pos = user32.GetCursorPos
+                    get_async_key_state = user32.GetAsyncKeyState
+                    while not stop_event.wait(1 / 60):
+                        if not get_async_key_state(0x01) & 0x8000:
+                            break
+                        point = _Win32Point()
+                        if not get_cursor_pos(ctypes.byref(point)):
+                            print("[VEL WINDOW WARNING] GetCursorPos thất bại trong fallback kéo")
+                            break
+
+                        target_x = origin_location[0] + point.x - origin_cursor[0]
+                        target_y = origin_location[1] + point.y - origin_cursor[1]
+                        with self._drag_fallback_lock:
+                            if self._drag_location_update_pending:
+                                continue
+                            self._drag_location_update_pending = True
+
+                        def apply_location(x=target_x, y=target_y):
+                            try:
+                                if (
+                                    not form.IsDisposed
+                                    and get_async_key_state(0x01) & 0x8000
+                                ):
+                                    form.Location = Drawing.Point(x, y)
+                            except Exception as e:
+                                print(f"[VEL WINDOW WARNING] Không cập nhật được vị trí cửa sổ: {e}")
+                                stop_event.set()
+                            finally:
+                                with self._drag_fallback_lock:
+                                    self._drag_location_update_pending = False
+
+                        try:
+                            form.BeginInvoke(Action(apply_location))
+                        except Exception as e:
+                            with self._drag_fallback_lock:
+                                self._drag_location_update_pending = False
+                            print(f"[VEL WINDOW WARNING] Không gửi được vị trí kéo tới UI thread: {e}")
+                            break
+                finally:
+                    stop_event.set()
+
+            self._drag_fallback_thread = threading.Thread(
+                target=move_window,
+                name="VEL-window-drag-fallback",
+                daemon=True,
+            )
+            self._drag_fallback_thread.start()
+            print("[VEL WINDOW] Đã bật fallback kéo cửa sổ có throttle 60 Hz")
+
+    def _stop_window_drag_fallback(self, *_args):
+        self._drag_fallback_stop.set()
 
     def _start_system_monitor(self):
         if psutil is None or self._system_monitor_thread is not None:
@@ -1133,6 +1336,8 @@ class VelAPI:
                     self._config[k] = patch[k]
             save_json(CONFIG_PATH, self._config)
         print(f"[VEL] Config updated: {patch}")
+        if "theme" in patch and self._window is not None:
+            _apply_win32_frameless_theme(self._window)
         return self._snapshot()
 
     def set_background_fit_mode(self, token: str, mode: str):
@@ -1400,6 +1605,8 @@ class VelAPI:
         if failure_message:
             self._toast(failure_message, "error")
             return self._snapshot()
+        if self._window is not None:
+            _apply_win32_frameless_theme(self._window)
         self._toast(f"Đã lưu theme {theme_name}", "success")
         self._broadcast_state(force=True)
         return self._snapshot()
@@ -1428,6 +1635,8 @@ class VelAPI:
         if failure_message:
             self._toast(failure_message, "error")
             return self._snapshot()
+        if self._window is not None:
+            _apply_win32_frameless_theme(self._window)
         self._toast(f"Đã xóa theme {target['name']}", "success")
         self._broadcast_state(force=True)
         return self._snapshot()
@@ -2086,11 +2295,488 @@ class VelAPI:
         self._update_job(job_id, force=True, status="error", progress=0, stage=err_msg)
 
 
-def inject_chrome(window, token: str):
+def _frameless_enabled_from_env() -> bool:
+    value = os.environ.get("VEL_FRAMELESS", "1").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
+_FRAMELESS_SUBCLASS_ID = 0x56454C
+_FRAMELESS_WINDOW_SUBCLASSES = {}
+
+
+class _Win32Rect(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _Win32Point(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _Win32NccalcSizeParams(ctypes.Structure):
+    _fields_ = [
+        ("rgrc", _Win32Rect * 3),
+        ("lppos", ctypes.c_void_p),
+    ]
+
+
+class _Win32MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("rcMonitor", _Win32Rect),
+        ("rcWork", _Win32Rect),
+        ("dwFlags", ctypes.c_ulong),
+    ]
+
+
+def _win32_top_hit_test(x, y, rect, border_x, top_resize_px, maximized):
+    if maximized or y < rect.top or y >= rect.top + top_resize_px:
+        return None
+    if x < rect.left + border_x:
+        return 13  # HTTOPLEFT
+    if x >= rect.right - border_x:
+        return 14  # HTTOPRIGHT
+    return 12  # HTTOP
+
+
+def _win32_screen_point_from_lparam(lparam):
+    x = ctypes.c_short(lparam & 0xFFFF).value
+    y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+    return x, y
+
+
+def _win32_pack_screen_point(x, y):
+    return ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+
+
+def _win32_adjust_nccalc_rect(rect, frame_x, frame_y, maximized, work_rect=None):
+    if maximized:
+        left = rect.left + frame_x
+        top = rect.top + frame_y
+        right = rect.right - frame_x
+        bottom = rect.bottom - frame_y
+        if work_rect is not None:
+            left = max(left, work_rect.left)
+            top = max(top, work_rect.top)
+            right = min(right, work_rect.right)
+            bottom = min(bottom, work_rect.bottom)
+        return left, top, right, bottom
+    return (
+        rect.left + frame_x,
+        rect.top,
+        rect.right - frame_x,
+        rect.bottom - frame_y,
+    )
+
+
+def _win32_frameless_padding_values(top_resize_px, maximized):
+    return (0, 0 if maximized else max(4, int(top_resize_px)), 0, 0)
+
+
+def _win32_resize_border_metrics(user32, hwnd):
+    get_dpi = getattr(user32, "GetDpiForWindow", None)
+    if get_dpi is not None:
+        get_dpi.argtypes = (ctypes.c_void_p,)
+        get_dpi.restype = ctypes.c_uint
+        dpi = get_dpi(hwnd)
+    else:
+        dpi = 96
+    if not dpi:
+        dpi = 96
+
+    get_metrics_for_dpi = getattr(user32, "GetSystemMetricsForDpi", None)
+    if get_metrics_for_dpi is not None:
+        get_metrics_for_dpi.argtypes = (ctypes.c_int, ctypes.c_uint)
+        get_metrics_for_dpi.restype = ctypes.c_int
+        frame_x = get_metrics_for_dpi(32, dpi)
+        frame_y = get_metrics_for_dpi(33, dpi)
+        padded = get_metrics_for_dpi(92, dpi)
+    else:
+        get_metrics = user32.GetSystemMetrics
+        get_metrics.argtypes = (ctypes.c_int,)
+        get_metrics.restype = ctypes.c_int
+        scale = dpi / 96
+        frame_x = round(get_metrics(32) * scale)
+        frame_y = round(get_metrics(33) * scale)
+        padded = round(get_metrics(92) * scale)
+    return frame_x + padded, frame_y + padded
+
+
+def _dispatch_form_action(form, action, label):
+    try:
+        from System import Action
+
+        if form.InvokeRequired:
+            form.BeginInvoke(Action(action))
+        else:
+            action()
+        return True
+    except Exception as e:
+        print(f"[VEL WINDOW WARNING] Không thể {label} trên WinForms UI thread: {e}")
+        return False
+
+
+def _set_win32_frameless_padding(window, enabled):
+    if sys.platform != "win32" or not getattr(window, "frameless", False):
+        return
+    import System.Windows.Forms as WinForms
+
+    top_resize_px = getattr(window, "_vel_top_resize_px", 4)
+    values = _win32_frameless_padding_values(
+        top_resize_px,
+        maximized=not enabled,
+    )
+
+    def apply_padding():
+        window.native.Padding = WinForms.Padding(*values)
+
+    _dispatch_form_action(window.native, apply_padding, "cập nhật padding")
+
+
+def _win32_monitor_work_area(user32, hwnd):
+    monitor_from_window = user32.MonitorFromWindow
+    monitor_from_window.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+    monitor_from_window.restype = ctypes.c_void_p
+    monitor = monitor_from_window(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    if not monitor:
+        return None
+
+    get_monitor_info = user32.GetMonitorInfoW
+    get_monitor_info.argtypes = (ctypes.c_void_p, ctypes.POINTER(_Win32MonitorInfo))
+    get_monitor_info.restype = ctypes.c_int
+    info = _Win32MonitorInfo()
+    info.cbSize = ctypes.sizeof(info)
+    if not get_monitor_info(monitor, ctypes.byref(info)):
+        return None
+    return info.rcWork
+
+
+def _enable_webview_app_region(settings):
+    if not hasattr(settings, "IsNonClientRegionSupportEnabled"):
+        print("[VEL WEBVIEW] app-region không được hỗ trợ bởi WebView2 Settings")
+        return False
+    try:
+        settings.IsNonClientRegionSupportEnabled = True
+        enabled = bool(settings.IsNonClientRegionSupportEnabled)
+    except Exception as e:
+        print(f"[VEL WEBVIEW WARNING] Không bật được app-region WebView2: {e}")
+        return False
+    if not enabled:
+        print("[VEL WEBVIEW WARNING] WebView2 không xác nhận đã bật app-region")
+        return False
+    print("[VEL WEBVIEW] app-region được bật trước navigation đầu tiên")
+    return True
+
+
+def _webview_app_region_disabled_by_env():
+    value = os.environ.get("VEL_WEBVIEW_APP_REGION", "1").strip().lower()
+    return value in ("0", "false", "no", "off")
+
+
+def _configure_webview_app_region(window):
+    if _webview_app_region_disabled_by_env():
+        window._vel_app_region_enabled = False
+        print("[VEL WEBVIEW] app-region tắt qua VEL_WEBVIEW_APP_REGION; dùng fallback kéo cửa sổ")
+        return
+
+    native = getattr(window, "native", None)
+    browser = getattr(native, "browser", None)
+    control = getattr(browser, "webview", None)
+    original_handler = getattr(browser, "on_webview_ready", None)
+    if control is None or original_handler is None:
+        window._vel_app_region_enabled = False
+        print("[VEL WEBVIEW] Không tìm thấy Edge WebView2; dùng fallback kéo cửa sổ")
+        return
+
+    try:
+        event = control.CoreWebView2InitializationCompleted
+
+        def on_webview_ready(sender, args):
+            enabled = False
+            if args.IsSuccess:
+                try:
+                    enabled = _enable_webview_app_region(sender.CoreWebView2.Settings)
+                except Exception as e:
+                    print(f"[VEL WEBVIEW WARNING] Không đọc được WebView2 Settings: {e}")
+            else:
+                print("[VEL WEBVIEW] WebView2 khởi tạo thất bại; dùng fallback kéo cửa sổ")
+            window._vel_app_region_enabled = enabled
+            print(
+                "[VEL WEBVIEW] Trạng thái app-region: "
+                f"supported={enabled}, enabled={enabled}; cấu hình trước navigation đầu tiên"
+            )
+            original_handler(sender, args)
+
+        event -= original_handler
+        event += on_webview_ready
+        window._vel_webview_init_handler = on_webview_ready
+        window._vel_app_region_enabled = False
+    except Exception as e:
+        window._vel_app_region_enabled = False
+        print(f"[VEL WEBVIEW WARNING] Không thể gắn handler app-region: {e}; dùng fallback kéo cửa sổ")
+
+
+def _apply_win32_frameless_theme(window):
+    if sys.platform != "win32" or not getattr(window, "frameless", False):
+        return
+
+    def apply_theme():
+        try:
+            import System.Drawing as Drawing
+
+            window.native.BackColor = Drawing.Color.FromArgb(9, 10, 16)
+        except Exception as e:
+            print(f"[VEL WINDOW WARNING] Không thể đồng bộ màu nền cửa sổ: {e}")
+
+        try:
+            hwnd = int(window.native.Handle.ToInt64())
+            dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+            set_attribute = dwmapi.DwmSetWindowAttribute
+            set_attribute.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.c_uint,
+            )
+            set_attribute.restype = ctypes.c_long
+
+            attributes = (
+                (20, ctypes.c_int(1), "immersive dark mode"),
+                (33, ctypes.c_int(2), "rounded window corners"),
+                (34, ctypes.c_uint32(0x00100A09), "dark border color"),
+            )
+            for attribute, value, label in attributes:
+                try:
+                    result = set_attribute(
+                        hwnd,
+                        attribute,
+                        ctypes.byref(value),
+                        ctypes.sizeof(value),
+                    )
+                    if result != 0:
+                        print(
+                            f"[VEL WINDOW WARNING] DWM {label} không được hỗ trợ/áp dụng: "
+                            f"HRESULT=0x{result & 0xFFFFFFFF:08X}"
+                        )
+                except Exception as e:
+                    print(f"[VEL WINDOW WARNING] Không thể đặt DWM {label}: {e}")
+
+            class Margins(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_int),
+                    ("right", ctypes.c_int),
+                    ("top", ctypes.c_int),
+                    ("bottom", ctypes.c_int),
+                ]
+
+            extend_frame = dwmapi.DwmExtendFrameIntoClientArea
+            extend_frame.argtypes = (ctypes.c_void_p, ctypes.POINTER(Margins))
+            extend_frame.restype = ctypes.c_long
+            result = extend_frame(hwnd, ctypes.byref(Margins(0, 0, 1, 0)))
+            if result != 0:
+                print(
+                    "[VEL WINDOW WARNING] DwmExtendFrameIntoClientArea thất bại: "
+                    f"HRESULT=0x{result & 0xFFFFFFFF:08X}"
+                )
+        except Exception as e:
+            print(f"[VEL WINDOW WARNING] DWM không khả dụng cho khung frameless: {e}")
+
+    _dispatch_form_action(window.native, apply_theme, "đồng bộ theme cửa sổ")
+
+
+def _install_win32_frameless_subclass(window, hwnd, user32):
+    if hwnd in _FRAMELESS_WINDOW_SUBCLASSES:
+        return
+
+    comctl32 = ctypes.WinDLL("comctl32", use_last_error=True)
+    subclass_proc_type = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    )
+    set_subclass = comctl32.SetWindowSubclass
+    set_subclass.argtypes = (
+        ctypes.c_void_p,
+        subclass_proc_type,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    )
+    set_subclass.restype = ctypes.c_int
+    def_subclass_proc = comctl32.DefSubclassProc
+    def_subclass_proc.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    )
+    def_subclass_proc.restype = ctypes.c_ssize_t
+
+    get_window_rect = user32.GetWindowRect
+    get_window_rect.argtypes = (ctypes.c_void_p, ctypes.POINTER(_Win32Rect))
+    get_window_rect.restype = ctypes.c_int
+    is_zoomed = user32.IsZoomed
+    is_zoomed.argtypes = (ctypes.c_void_p,)
+    is_zoomed.restype = ctypes.c_int
+    is_iconic = user32.IsIconic
+    is_iconic.argtypes = (ctypes.c_void_p,)
+    is_iconic.restype = ctypes.c_int
+
+    hit_test_logged = False
+    def handle_message(hwnd_value, message, wparam, lparam, _subclass_id, _ref_data):
+        nonlocal hit_test_logged
+        try:
+            if message == 0x0083 and wparam:  # WM_NCCALCSIZE
+                params = ctypes.cast(
+                    ctypes.c_void_p(lparam),
+                    ctypes.POINTER(_Win32NccalcSizeParams),
+                ).contents
+                rect = params.rgrc[0]
+                frame_x, frame_y = _win32_resize_border_metrics(user32, hwnd_value)
+                maximized = bool(is_zoomed(hwnd_value))
+                work_area = _win32_monitor_work_area(user32, hwnd_value) if maximized else None
+                if maximized and work_area is None:
+                    print(
+                        "[VEL WINDOW WARNING] Không đọc được rcWork khi maximize; "
+                        "chuyển WM_NCCALCSIZE cho Windows để giữ taskbar"
+                    )
+                    return def_subclass_proc(hwnd_value, message, wparam, lparam)
+                adjusted = _win32_adjust_nccalc_rect(
+                    rect,
+                    frame_x,
+                    frame_y,
+                    maximized,
+                    work_area,
+                )
+                rect.left, rect.top, rect.right, rect.bottom = adjusted
+                return 0
+            if message == 0x0086 and not is_iconic(hwnd_value):  # WM_NCACTIVATE
+                return def_subclass_proc(hwnd_value, message, wparam, -1)
+            if message == 0x0084:  # WM_NCHITTEST
+                if not hit_test_logged:
+                    print("[VEL WINDOW] Win32 WM_NCHITTEST subclass is active")
+                    hit_test_logged = True
+                if is_zoomed(hwnd_value):
+                    return def_subclass_proc(hwnd_value, message, wparam, lparam)
+                rect = _Win32Rect()
+                if get_window_rect(hwnd_value, ctypes.byref(rect)):
+                    x, y = _win32_screen_point_from_lparam(lparam)
+                    border_x, border_y = _win32_resize_border_metrics(user32, hwnd_value)
+                    hit = _win32_top_hit_test(
+                        x,
+                        y,
+                        rect,
+                        border_x,
+                        max(4, border_y),
+                        False,
+                    )
+                    if hit is not None:
+                        return hit
+        except Exception as e:
+            print(f"[VEL WINDOW WARNING] Win32 frameless hit-test failed: {e}")
+        return def_subclass_proc(hwnd_value, message, wparam, lparam)
+
+    callback = subclass_proc_type(handle_message)
+    ctypes.set_last_error(0)
+    if not set_subclass(hwnd, callback, _FRAMELESS_SUBCLASS_ID, 0):
+        error = ctypes.get_last_error()
+        if error:
+            raise ctypes.WinError(error)
+        raise RuntimeError("Không thể cài Win32 subclass cho khung cửa sổ frameless")
+
+    _FRAMELESS_WINDOW_SUBCLASSES[hwnd] = (callback, comctl32)
+    window.events.closed += lambda *_args: _FRAMELESS_WINDOW_SUBCLASSES.pop(hwnd, None)
+
+
+def _hide_win32_frameless_border(window):
+    _apply_win32_frameless_theme(window)
+
+
+def _ensure_win32_frameless_resize(window):
+    if sys.platform != "win32" or not window.frameless:
+        return
+    if not window.resizable:
+        _apply_win32_frameless_theme(window)
+        _configure_webview_app_region(window)
+        return
+
+    hwnd = int(window.native.Handle.ToInt64())
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    get_style = user32.GetWindowLongW
+    get_style.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    get_style.restype = ctypes.c_long
+    set_style = user32.SetWindowLongW
+    set_style.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_long)
+    set_style.restype = ctypes.c_long
+    set_window_pos = user32.SetWindowPos
+    set_window_pos.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    )
+    set_window_pos.restype = ctypes.c_int
+
+    style_index = -16
+    window_style = get_style(hwnd, style_index)
+    caption = 0x00C00000
+    thick_frame = 0x00040000
+    system_menu = 0x00080000
+    minimize_box = 0x00020000
+    maximize_box = 0x00010000
+    required_style = caption | thick_frame | system_menu | minimize_box | maximize_box
+    updated_style = window_style | required_style
+
+    if updated_style != window_style:
+        ctypes.set_last_error(0)
+        set_style(hwnd, style_index, updated_style)
+        if get_style(hwnd, style_index) != updated_style:
+            error = ctypes.get_last_error()
+            if error:
+                raise ctypes.WinError(error)
+            raise RuntimeError("Không thể bật style caption/resize cho cửa sổ frameless")
+    if (get_style(hwnd, style_index) & required_style) != required_style:
+        raise RuntimeError("Cửa sổ frameless thiếu style caption/resize cần thiết")
+
+    if window.resizable:
+        _, border_y = _win32_resize_border_metrics(user32, hwnd)
+        window._vel_top_resize_px = max(4, border_y)
+        is_zoomed = user32.IsZoomed
+        is_zoomed.argtypes = (ctypes.c_void_p,)
+        is_zoomed.restype = ctypes.c_int
+        _set_win32_frameless_padding(window, enabled=not bool(is_zoomed(hwnd)))
+        _install_win32_frameless_subclass(window, hwnd, user32)
+        frame_changed = 0x0020 | 0x0010 | 0x0004 | 0x0002 | 0x0001
+        if not set_window_pos(hwnd, None, 0, 0, 0, 0, frame_changed):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    _apply_win32_frameless_theme(window)
+    _configure_webview_app_region(window)
+
+
+def inject_chrome(window, token: str, frameless: bool):
     if not CHROME_JS_PATH.exists():
         print(f"[VEL ERROR] KHONG TIM THAY FILE: {CHROME_JS_PATH}")
         return
-    js = CHROME_JS_PATH.read_text(encoding="utf-8").replace("__VEL_AUTH_TOKEN__", token)
+    js = (
+        CHROME_JS_PATH.read_text(encoding="utf-8")
+        .replace("__VEL_AUTH_TOKEN__", token)
+        .replace("__VEL_FRAMELESS__", "true" if frameless else "false")
+        .replace(
+            "__VEL_APP_REGION_ENABLED__",
+            "true" if getattr(window, "_vel_app_region_enabled", False) else "false",
+        )
+    )
 
     def _inject():
         try:
@@ -2118,6 +2804,9 @@ if __name__ == "__main__":
     print("=" * 48)
 
     api = VelAPI()
+    frameless = _frameless_enabled_from_env()
+    if not frameless:
+        print("[VEL WINDOW] Frameless đã tắt qua VEL_FRAMELESS")
     window = webview.create_window(
         "VEL // Gaming Social Browser",
         url=HOME_URI,
@@ -2126,12 +2815,23 @@ if __name__ == "__main__":
         height=840,
         min_size=(900, 600),
         background_color="#07070c",
+        frameless=frameless,
+        easy_drag=False,
+        resizable=True,
+        shadow=not frameless,
     )
     api._attach_window(window)
-    window.events.loaded += lambda: inject_chrome(window, api._token)
+    window.events.closed += api._stop_window_drag_fallback
+    window.events.maximized += api._on_window_maximized
+    window.events.restored += api._on_window_restored
+    if frameless:
+        window.events.before_show += lambda: _ensure_win32_frameless_resize(window)
+        window.events.shown += lambda: _hide_win32_frameless_border(window)
+    window.events.loaded += lambda: inject_chrome(window, api._token, frameless)
     api._start_system_monitor()
     try:
         webview.start(private_mode=False, storage_path=str(PROFILE_DIR))
     finally:
+        api._stop_window_drag_fallback()
         api._stop_system_monitor()
         api._stop_background_http_server()

@@ -1,5 +1,7 @@
 (function () {
   const API_TOKEN = '__VEL_AUTH_TOKEN__';
+  const WINDOW_FRAMELESS = __VEL_FRAMELESS__;
+  const APP_REGION_ENABLED = __VEL_APP_REGION_ENABLED__;
   if (window.__VEL_CHROME_MOUNTED) return;
   window.__VEL_CHROME_MOUNTED = true;
 
@@ -255,6 +257,8 @@
       '.badge { position:absolute; top:2px; right:2px; min-width:15px; height:15px; padding:0 4px; border-radius:8px; background:var(--accent); color:#09090d; font-family:Consolas,monospace; font-size:9px; font-weight:800; display:none; align-items:center; justify-content:center; }',
       '.badge.show { display:flex; }',
       '.topbar { position:fixed; top:0; left:54px; right:0; height:46px; background:var(--bg-bar); border-bottom:1px solid var(--line); display:flex; align-items:center; gap:8px; padding:0 10px; z-index:9; transition:transform .18s ease; }',
+      '.topbar.app-region-enabled { -webkit-app-region:drag; app-region:drag; }',
+      '.topbar.app-region-enabled .nav-group,.topbar.app-region-enabled .tabs,.topbar.app-region-enabled .tab,.topbar.app-region-enabled .tab *, .topbar.app-region-enabled .tab-add,.topbar.app-region-enabled button,.topbar.app-region-enabled button *, .topbar.app-region-enabled input,.topbar.app-region-enabled .omnibar,.topbar.app-region-enabled .omnibar *, .topbar.app-region-enabled .pick-cta,.topbar.app-region-enabled .dl-cta,.topbar.app-region-enabled .window-controls { -webkit-app-region:no-drag; app-region:no-drag; }',
       ':host(.nav-bg-enabled) .sidebar,:host(.nav-bg-enabled) .topbar { background-image:linear-gradient(rgba(9,10,16,var(--nav-bg-overlay-opacity,.42)),rgba(9,10,16,var(--nav-bg-overlay-opacity,.42))),var(--custom-bg-image); background-color:var(--bg-bar); background-size:var(--nav-bg-size,cover); background-repeat:var(--nav-bg-repeat,no-repeat); background-position:center; transition:background-size .22s ease,background-position .22s ease,transform .18s ease; }',
       ':host(.nav-video-enabled) .sidebar,:host(.nav-video-enabled) .topbar { background-image:none; background-color:rgba(9,10,16,var(--nav-bg-overlay-opacity,.42)); }',
       '.nav-background-video { position:fixed; inset:0; z-index:0; width:100vw; height:100vh; pointer-events:none; clip-path:polygon(0 0,100% 0,100% 46px,54px 46px,54px 100%,0 100%); transition:opacity .16s ease,width .22s ease,height .22s ease; }',
@@ -269,6 +273,13 @@
       '.nav-group { display:flex; align-items:center; gap:3px; flex-shrink:0; }',
       '.ico-btn { width:28px; height:28px; border:1px solid transparent; background:transparent; color:#a4a9c0; cursor:pointer; border-radius:5px; display:flex; align-items:center; justify-content:center; }',
       '.ico-btn:hover { background:var(--surface); color:#fff; border-color:var(--line); }',
+      '.window-mark { width:24px; height:24px; display:flex; align-items:center; justify-content:center; flex-shrink:0; border:1px solid var(--accent); background:linear-gradient(135deg,var(--accent),#140b12); color:#fff; font-size:12px; font-weight:900; box-shadow:0 0 8px var(--soft); }',
+      '.window-drag-spacer { flex:1; min-width:12px; height:100%; }',
+      '.window-controls { display:flex; align-items:center; gap:4px; flex-shrink:0; }',
+      '.window-control { width:28px; height:28px; display:flex; align-items:center; justify-content:center; flex-shrink:0; border:1px solid transparent; border-radius:4px; background:transparent; color:#a4a9c0; font:14px/1 \"Segoe UI\",sans-serif; cursor:pointer; }',
+      '.window-control:hover { background:var(--surface); color:#fff; border-color:var(--border); }',
+      '.window-control.close:hover { background:#e11d48; color:#fff; border-color:#e11d48; }',
+      '.window-frame-border { position:fixed; inset:0; z-index:2147483647; border:1px solid var(--accent); box-shadow:inset 0 0 8px var(--soft); pointer-events:none; }',
       '.tabs { display:flex; align-items:center; gap:4px; max-width:360px; overflow-x:auto; scrollbar-width:none; flex-shrink:1; }',
       '.tabs::-webkit-scrollbar { display:none; }',
       '.tab { display:flex; align-items:center; gap:6px; height:30px; padding:0 10px; max-width:120px; background:rgba(255,255,255,0.035); border:1px solid var(--line); color:var(--muted); font-size:11px; font-weight:700; cursor:pointer; flex-shrink:0; clip-path:polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px); }',
@@ -567,6 +578,7 @@
     ]);
 
     // ---- Topbar ----
+    let syncWindowDragOverlay = null;
     const tabStrip = el('div', { className: 'tabs' });
     const omniInput = el('input', {
       className: 'omni-input',
@@ -596,7 +608,37 @@
       }
     }, [ICONS.grid(), el('span', { text: 'CHỌN' }), pickCountEl]);
 
-    const topbar = el('header', { className: 'topbar' }, [
+    const windowDragSpacer = WINDOW_FRAMELESS ? el('div', { className: 'window-drag-spacer' }) : null;
+    const windowControls = WINDOW_FRAMELESS ? el('div', { className: 'window-controls' }, [
+      el('button', {
+        className: 'window-control',
+        type: 'button',
+        title: 'Thu nhỏ',
+        text: '—',
+        onclick: event => {
+          if (event.isTrusted) withApi(api => api.minimize_window());
+        }
+      }),
+      el('button', {
+        className: 'window-control',
+        type: 'button',
+        title: 'Phóng to / khôi phục',
+        text: '□',
+        onclick: event => {
+          if (event.isTrusted) withApi(api => api.toggle_window_state());
+        }
+      }),
+      el('button', {
+        className: 'window-control close',
+        type: 'button',
+        title: 'Đóng VEL',
+        text: '×',
+        onclick: event => {
+          if (event.isTrusted) withApi(api => api.close_window());
+        }
+      })
+    ]) : null;
+    const topbarChildren = [
       el('div', { className: 'nav-group' }, [
         el('button', { className: 'ico-btn', title: 'Quay lại', onclick: () => { playSfx('click'); window.history.back(); } }, [ICONS.back()]),
         el('button', { className: 'ico-btn', title: 'Tiến tới', onclick: () => { playSfx('click'); window.history.forward(); } }, [ICONS.fwd()]),
@@ -618,7 +660,15 @@
           withApi(api => api.download_url(location.href));
         }
       }, [ICONS.dl(), el('span', { text: 'TẢI' })])
-    ]);
+    ];
+    if (WINDOW_FRAMELESS) {
+      topbarChildren.unshift(el('span', { className: 'window-mark', title: 'VEL', text: 'V' }));
+      topbarChildren.push(windowDragSpacer, windowControls);
+    }
+    const topbar = el('header', { className: 'topbar' }, topbarChildren);
+    if (WINDOW_FRAMELESS && APP_REGION_ENABLED) {
+      topbar.classList.add('app-region-enabled');
+    }
 
     // ---- Download Drawer ----
     const pasteInput = el('input', {
@@ -984,6 +1034,7 @@
     }, [pickerModal]);
 
     const toastEl = el('div', { className: 'toast' });
+    const windowFrameBorder = WINDOW_FRAMELESS ? el('div', { className: 'window-frame-border', 'aria-hidden': 'true' }) : null;
 
     shadow.appendChild(sidebar);
     shadow.appendChild(topbar);
@@ -992,6 +1043,70 @@
     shadow.appendChild(mediaPill);
     shadow.appendChild(pickerBackdrop);
     shadow.appendChild(toastEl);
+    if (windowFrameBorder) shadow.appendChild(windowFrameBorder);
+
+    // app-region trong Shadow DOM cần kiểm thử native; đặt VEL_WEBVIEW_APP_REGION=0
+    // nếu WebView2 không nhận CSS này để dùng overlay fallback bên dưới.
+    if (WINDOW_FRAMELESS && windowDragSpacer && !APP_REGION_ENABLED) {
+      const dragOverlay = document.createElement('div');
+      dragOverlay.setAttribute('aria-hidden', 'true');
+      dragOverlay.style.cssText = [
+        'position:fixed!important',
+        'z-index:2147483647!important',
+        'display:block!important',
+        'padding:0!important',
+        'margin:0!important',
+        'border:0!important',
+        'background:transparent!important',
+        'pointer-events:auto!important',
+        'cursor:move!important',
+        'user-select:none!important',
+        '-webkit-user-select:none!important'
+      ].join(';');
+
+      syncWindowDragOverlay = () => {
+        const rect = windowDragSpacer.getBoundingClientRect();
+        const topGutter = Math.min(8, rect.height);
+        const dragHeight = Math.max(0, rect.height - topGutter);
+        dragOverlay.style.left = rect.left + 'px';
+        dragOverlay.style.top = rect.top + topGutter + 'px';
+        dragOverlay.style.width = rect.width + 'px';
+        dragOverlay.style.height = dragHeight + 'px';
+        dragOverlay.style.display = rect.width > 0 && dragHeight > 0 ? 'block' : 'none';
+      };
+
+      dragOverlay.addEventListener('click', event => {
+        if (event.isTrusted && event.detail === 2) {
+          event.preventDefault();
+          withApi(api => api.toggle_window_state());
+        }
+      });
+      let dragStartPoint = null;
+      const startNativeDragAfterMove = event => {
+        if (!dragStartPoint || !event.buttons) return;
+        const dx = event.screenX - dragStartPoint.x;
+        const dy = event.screenY - dragStartPoint.y;
+        if (dx * dx + dy * dy < 16) return;
+        dragStartPoint = null;
+        withApi(api => api.begin_window_drag());
+      };
+      const clearPendingDrag = () => { dragStartPoint = null; };
+      dragOverlay.addEventListener('mousedown', event => {
+        if (!event.isTrusted || event.button !== 0) return;
+        event.preventDefault();
+        dragStartPoint = { x: event.screenX, y: event.screenY };
+      });
+      window.addEventListener('mousemove', startNativeDragAfterMove);
+      window.addEventListener('mouseup', clearPendingDrag);
+      window.addEventListener('blur', clearPendingDrag);
+      document.body.appendChild(dragOverlay);
+      window.addEventListener('resize', syncWindowDragOverlay, { passive: true });
+      if (typeof ResizeObserver === 'function') {
+        const dragOverlayObserver = new ResizeObserver(syncWindowDragOverlay);
+        dragOverlayObserver.observe(windowDragSpacer);
+      }
+      syncWindowDragOverlay();
+    }
 
     // ---- Media Detection Helpers ----
     function isSupportedPostUrl(u) {
@@ -1742,6 +1857,7 @@
         }, nodes);
         tabStrip.appendChild(tabEl);
       });
+      if (syncWindowDragOverlay) syncWindowDragOverlay();
     }
 
     function renderDownloads() {
