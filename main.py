@@ -644,6 +644,8 @@ class VelAPI:
     def __init__(self):
         self._window = None
         self._token = secrets.token_hex(32)
+        # CẢNH BÁO: Lock này KHÔNG re-entrant. TUYỆT ĐỐI KHÔNG gọi self._snapshot()
+        # hoặc bất kỳ hàm nào khác acquire self._lock ở bên trong khối `with self._lock:`.
         self._lock = threading.Lock()
         self._window_state_lock = threading.Lock()
         self._window_is_maximized = False
@@ -679,7 +681,14 @@ class VelAPI:
         self._history = load_json(HISTORY_PATH, [])
         if not isinstance(self._history, list):
             self._history = []
-        self._tabs = [dict(t) for t in DEFAULT_TABS]
+        self._tabs = [
+            {
+                **t,
+                "history": [t["url"]],
+                "history_index": 0,
+            }
+            for t in DEFAULT_TABS
+        ]
         self._active_tab_id = "home" if HOME_PATH.exists() else "tiktok"
         self._queue = []
         self._ffmpeg = find_ffmpeg()
@@ -1683,6 +1692,30 @@ class VelAPI:
         self._broadcast_state(force=True)
         return self._snapshot()
 
+    MAX_TAB_HISTORY = 50
+
+    def _push_tab_history(self, tab: dict, url: str):
+        history = tab.get("history")
+        if not isinstance(history, list) or not history:
+            history = [tab["url"]] if tab.get("url") else []
+            index = max(0, len(history) - 1)
+        else:
+            index = tab.get("history_index", len(history) - 1)
+            index = max(0, min(index, len(history) - 1))
+        if history and history[index] == url:
+            tab["history"] = history
+            tab["history_index"] = index
+            return
+        history = history[:index + 1]
+        history.append(url)
+        index = len(history) - 1
+        if len(history) > self.MAX_TAB_HISTORY:
+            overflow = len(history) - self.MAX_TAB_HISTORY
+            history = history[overflow:]
+            index = max(0, index - overflow)
+        tab["history"] = history
+        tab["history_index"] = index
+
     def navigate(self, token: str, raw_url: str, tab_id: str = None):
         if not self._authorized(token, "navigate"):
             return self._snapshot()
@@ -1693,10 +1726,53 @@ class VelAPI:
             tid = tab_id or self._active_tab_id
             found = next((t for t in self._tabs if t["id"] == tid), None)
             if found:
+                self._push_tab_history(found, target)
                 found["url"] = target
                 found["title"] = "VEL DECK" if target == "vel://home" else short_label_from_url(target)
                 self._active_tab_id = tid
         self._schedule_load(target)
+        return self._snapshot()
+
+    def go_back(self, token: str, tab_id: str = None):
+        if not self._authorized(token, "go_back"):
+            return self._snapshot()
+        target_url = None
+        with self._lock:
+            tid = tab_id or self._active_tab_id
+            found = next((t for t in self._tabs if t["id"] == tid), None)
+            if found:
+                history = found.get("history") if isinstance(found.get("history"), list) else []
+                index = found.get("history_index", 0)
+                if history and index > 0:
+                    index -= 1
+                    found["history_index"] = index
+                    target_url = history[index]
+                    found["url"] = target_url
+                    found["title"] = "VEL DECK" if target_url == "vel://home" else short_label_from_url(target_url)
+                    self._active_tab_id = tid
+        if target_url:
+            self._schedule_load(target_url)
+        return self._snapshot()
+
+    def go_forward(self, token: str, tab_id: str = None):
+        if not self._authorized(token, "go_forward"):
+            return self._snapshot()
+        target_url = None
+        with self._lock:
+            tid = tab_id or self._active_tab_id
+            found = next((t for t in self._tabs if t["id"] == tid), None)
+            if found:
+                history = found.get("history") if isinstance(found.get("history"), list) else []
+                index = found.get("history_index", 0)
+                if history and index < len(history) - 1:
+                    index += 1
+                    found["history_index"] = index
+                    target_url = history[index]
+                    found["url"] = target_url
+                    found["title"] = "VEL DECK" if target_url == "vel://home" else short_label_from_url(target_url)
+                    self._active_tab_id = tid
+        if target_url:
+            self._schedule_load(target_url)
         return self._snapshot()
 
     def switch_tab(self, token: str, tab_id: str):
@@ -1705,11 +1781,16 @@ class VelAPI:
         target_url = None
         with self._lock:
             found = next((t for t in self._tabs if t["id"] == tab_id), None)
-            if not found:
-                return self._snapshot()
-            self._active_tab_id = tab_id
-            target_url = found["url"]
-        self._schedule_load(target_url)
+            if found:
+                self._active_tab_id = tab_id
+                history = found.get("history") if isinstance(found.get("history"), list) else []
+                index = found.get("history_index", 0)
+                if history and 0 <= index < len(history):
+                    target_url = history[index]
+                else:
+                    target_url = found["url"]
+        if target_url:
+            self._schedule_load(target_url)
         return self._snapshot()
 
     def new_tab(self, token: str, raw_url: str = "vel://home"):
@@ -1723,6 +1804,8 @@ class VelAPI:
                 "title": "VEL DECK" if target == "vel://home" else short_label_from_url(target),
                 "url": target,
                 "pinned": False,
+                "history": [target],
+                "history_index": 0,
             })
             self._active_tab_id = new_id
         self._schedule_load(target)
@@ -1740,16 +1823,15 @@ class VelAPI:
                 load_target = "vel://home"
             else:
                 idx = next((i for i, t in enumerate(self._tabs) if t["id"] == tab_id), -1)
-                if idx == -1:
-                    return self._snapshot()
-                if self._tabs[idx].get("id") == "home" and self._tabs[idx].get("pinned") is True:
-                    return self._snapshot()
-                was_active = self._tabs[idx]["id"] == self._active_tab_id
-                self._tabs.pop(idx)
-                if was_active:
-                    new_idx = max(0, idx - 1)
-                    self._active_tab_id = self._tabs[new_idx]["id"]
-                    load_target = self._tabs[new_idx]["url"]
+                if idx != -1 and not (
+                    self._tabs[idx].get("id") == "home" and self._tabs[idx].get("pinned") is True
+                ):
+                    was_active = self._tabs[idx]["id"] == self._active_tab_id
+                    self._tabs.pop(idx)
+                    if was_active:
+                        new_idx = max(0, idx - 1)
+                        self._active_tab_id = self._tabs[new_idx]["id"]
+                        load_target = self._tabs[new_idx]["url"]
         if load_target:
             self._schedule_load(load_target)
         return self._snapshot()
@@ -1765,6 +1847,7 @@ class VelAPI:
             found = next((t for t in self._tabs if t["id"] == self._active_tab_id), None)
             if found:
                 if found["url"] != vel_url:
+                    self._push_tab_history(found, vel_url)
                     found["url"] = vel_url
                     changed = True
                 clean_title = "VEL DECK" if vel_url == "vel://home" else (page_title or short_label_from_url(vel_url))

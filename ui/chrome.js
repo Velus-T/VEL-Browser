@@ -644,10 +644,26 @@
         }
       })
     ]) : null;
+    const btnBack = el('button', {
+      className: 'ico-btn',
+      title: 'Quay lại',
+      onclick: () => {
+        playSfx('click');
+        withApi(api => api.go_back(state.active_tab_id));
+      }
+    }, [ICONS.back()]);
+    const btnFwd = el('button', {
+      className: 'ico-btn',
+      title: 'Tiến tới',
+      onclick: () => {
+        playSfx('click');
+        withApi(api => api.go_forward(state.active_tab_id));
+      }
+    }, [ICONS.fwd()]);
     const topbarChildren = [
       el('div', { className: 'nav-group' }, [
-        el('button', { className: 'ico-btn', title: 'Quay lại', onclick: () => { playSfx('click'); window.history.back(); } }, [ICONS.back()]),
-        el('button', { className: 'ico-btn', title: 'Tiến tới', onclick: () => { playSfx('click'); window.history.forward(); } }, [ICONS.fwd()]),
+        btnBack,
+        btnFwd,
         el('button', { className: 'ico-btn', title: 'Tải lại', onclick: () => { playSfx('click'); window.location.reload(); } }, [ICONS.reload()])
       ]),
       tabStrip,
@@ -1909,6 +1925,14 @@
       }
     }
 
+    function updateNavButtons() {
+      const activeTab = (state.tabs || []).find(t => t.id === state.active_tab_id);
+      const hist = (activeTab && Array.isArray(activeTab.history)) ? activeTab.history : [];
+      const idx = (activeTab && typeof activeTab.history_index === 'number') ? activeTab.history_index : 0;
+      btnBack.disabled = idx <= 0;
+      btnFwd.disabled = idx >= hist.length - 1;
+    }
+
     function syncState(next) {
       if (!next) return;
       if (stateSynced) {
@@ -1929,6 +1953,7 @@
       applyTheme(state.config || {});
       syncCustomAssets(state.config || {});
       renderTabs();
+      updateNavButtons();
       renderDownloads();
       highlightSidebar();
       if (shadow.activeElement !== omniInput) {

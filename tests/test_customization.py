@@ -741,6 +741,92 @@ class CustomizationTests(unittest.TestCase):
         self.assertNotIn("attachShadow({ mode: 'open' })", chrome_js)
         self.assertNotIn(".shadowRoot", chrome_js)
 
+    def test_per_tab_history_back_forward_and_isolation(self):
+        api = self.make_api()
+        with patch.object(api, "_schedule_load") as mock_load:
+            tab_a = api._active_tab_id
+            api.navigate(api._token, "https://example.com/a1", tab_a)
+            api.navigate(api._token, "https://example.com/a2", tab_a)
+            api.navigate(api._token, "https://example.com/a3", tab_a)
+
+            # Open second tab and navigate independently.
+            snap_b = api.new_tab(api._token, "https://example.org/b1")
+            tab_b = snap_b["active_tab_id"]
+            api.navigate(api._token, "https://example.org/b2", tab_b)
+
+            # Back on tab B only affects tab B.
+            snap = api.go_back(api._token, tab_b)
+            tb = next(t for t in snap["tabs"] if t["id"] == tab_b)
+            ta = next(t for t in snap["tabs"] if t["id"] == tab_a)
+            self.assertEqual(tb["url"], "https://example.org/b1")
+            self.assertEqual(tb["history_index"], 0)
+            self.assertEqual(ta["url"], "https://example.com/a3")
+            self.assertEqual(ta["history_index"], 3)
+
+            # Switch back to tab A: history untouched, loads tab A's current URL.
+            mock_load.reset_mock()
+            api.switch_tab(api._token, tab_a)
+            mock_load.assert_called_once_with("https://example.com/a3")
+
+            # Back and forward on tab A.
+            api.go_back(api._token, tab_a)
+            self.assertEqual(mock_load.call_args[0][0], "https://example.com/a2")
+            api.go_forward(api._token, tab_a)
+            self.assertEqual(mock_load.call_args[0][0], "https://example.com/a3")
+
+    def test_per_tab_history_truncates_forward_and_caps_at_50(self):
+        api = self.make_api()
+        with patch.object(api, "_schedule_load") as mock_load:
+            tid = api._active_tab_id
+            api.navigate(api._token, "https://example.com/a", tid)
+            api.navigate(api._token, "https://example.com/b", tid)
+            api.navigate(api._token, "https://example.com/c", tid)
+
+            api.go_back(api._token, tid)  # back to b
+            snap = api.navigate(api._token, "https://example.com/d", tid)
+            tab = next(t for t in snap["tabs"] if t["id"] == tid)
+            self.assertEqual(
+                tab["history"][-3:],
+                [
+                    "https://example.com/a",
+                    "https://example.com/b",
+                    "https://example.com/d",
+                ],
+            )
+            self.assertNotIn("https://example.com/c", tab["history"])
+
+            # Navigate 60 times -> cap at 50 URLs.
+            for i in range(60):
+                snap = api.navigate(api._token, f"https://example.com/page-{i}", tid)
+            tab = next(t for t in snap["tabs"] if t["id"] == tid)
+            self.assertEqual(len(tab["history"]), 50)
+            self.assertEqual(tab["history_index"], 49)
+            self.assertEqual(tab["history"][0], "https://example.com/page-10")
+            self.assertEqual(tab["history"][-1], "https://example.com/page-59")
+
+            # Boundary go_forward does nothing.
+            mock_load.reset_mock()
+            snap_fwd = api.go_forward(api._token, tid)
+            tab = next(t for t in snap_fwd["tabs"] if t["id"] == tid)
+            self.assertEqual(tab["history_index"], 49)
+            mock_load.assert_not_called()
+
+            # Boundary go_back on a fresh tab does nothing.
+            snap_new = api.new_tab(api._token, "vel://home")
+            new_tid = snap_new["active_tab_id"]
+            mock_load.reset_mock()
+            snap_back = api.go_back(api._token, new_tid)
+            new_tab = next(t for t in snap_back["tabs"] if t["id"] == new_tid)
+            self.assertEqual(new_tab["history_index"], 0)
+            mock_load.assert_not_called()
+
+    def test_chrome_uses_per_tab_back_forward_api(self):
+        chrome_js = Path(main.CHROME_JS_PATH).read_text(encoding="utf-8")
+        self.assertIn("api.go_back(state.active_tab_id)", chrome_js)
+        self.assertIn("api.go_forward(state.active_tab_id)", chrome_js)
+        self.assertNotIn("window.history.back()", chrome_js)
+        self.assertNotIn("window.history.forward()", chrome_js)
+
 
 if __name__ == "__main__":
     unittest.main()
