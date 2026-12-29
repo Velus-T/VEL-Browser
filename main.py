@@ -702,6 +702,8 @@ class VelAPI:
         self._drag_fallback_stop.set()
         self._drag_fallback_thread = None
         self._drag_location_update_pending = False
+        self._pending_load_timer = None
+        self._pending_load_lock = threading.Lock()
 
     def _attach_window(self, window):
         self._window = window
@@ -1073,7 +1075,14 @@ class VelAPI:
             except Exception as e:
                 print(f"[VEL LOAD ERROR] {real}: {e}")
 
-        threading.Timer(0.06, _do_load).start()
+        with self._pending_load_lock:
+            old_timer = self._pending_load_timer
+            if old_timer is not None:
+                old_timer.cancel()
+            timer = threading.Timer(0.06, _do_load)
+            timer.daemon = True
+            self._pending_load_timer = timer
+            timer.start()
 
     def _snapshot(self):
         with self._system_stats_lock:
@@ -1833,7 +1842,8 @@ class VelAPI:
                 })
                 self._active_tab_id = new_id
                 load_target = target
-        if load_target:
+        self._broadcast_state(force=True)
+        if load_target and not (load_target == "vel://home" and self._is_home_origin()):
             self._schedule_load(load_target)
         return self._snapshot()
 
@@ -1879,7 +1889,8 @@ class VelAPI:
                         new_idx = max(0, idx - 1)
                         self._active_tab_id = self._tabs[new_idx]["id"]
                         load_target = self._tabs[new_idx]["url"]
-        if load_target:
+        self._broadcast_state(force=True)
+        if load_target and not (load_target == "vel://home" and self._is_home_origin()):
             self._schedule_load(load_target)
         return self._snapshot()
 
