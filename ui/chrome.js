@@ -233,9 +233,9 @@
         'html::-webkit-scrollbar-track,body::-webkit-scrollbar-track,html::-webkit-scrollbar-corner,body::-webkit-scrollbar-corner { background:transparent !important; } ' +
         'html::-webkit-scrollbar-thumb,body::-webkit-scrollbar-thumb { background:linear-gradient(180deg,' + colors.accent2 + ',' + colors.accent + ') !important; border:2px solid transparent !important; border-radius:999px !important; background-clip:padding-box !important; min-height:30px !important; } ' +
         'html::-webkit-scrollbar-thumb:hover,body::-webkit-scrollbar-thumb:hover { background:' + colors.accent2 + ' !important; } ' +
-        'body { margin-left: 54px !important; margin-top: ' + (focusMode ? '0px' : '46px') + ' !important; ' +
+        'body { margin-left: 54px !important; margin-top: ' + (focusMode ? '0px' : '74px') + ' !important; ' +
         'width: calc(100% - 54px) !important; max-width: calc(100% - 54px) !important; ' +
-        'min-height: calc(100vh - ' + (focusMode ? '0px' : '46px') + ') !important; overflow-x: clip !important; }';
+        'min-height: calc(100vh - ' + (focusMode ? '0px' : '74px') + ') !important; overflow-x: clip !important; }';
     }
     applyPageOffset(false, themeForConfig(state.config));
     (document.head || document.documentElement).appendChild(offsetStyle);
@@ -262,12 +262,15 @@
       '.spacer { flex:1; }',
       '.badge { position:absolute; top:2px; right:2px; min-width:15px; height:15px; padding:0 4px; border-radius:8px; background:var(--accent); color:#09090d; font-family:Consolas,monospace; font-size:9px; font-weight:800; display:none; align-items:center; justify-content:center; }',
       '.badge.show { display:flex; }',
-      '.topbar { position:fixed; top:0; left:54px; right:0; height:46px; background:var(--bg-bar); border-bottom:1px solid var(--line); display:flex; align-items:center; gap:8px; padding:0 10px; z-index:9; transition:transform .18s ease; }',
-      '.topbar.app-region-enabled { -webkit-app-region:drag; app-region:drag; }',
+      '.topbar { position:fixed; top:0; left:54px; right:0; height:74px; background:var(--bg-bar); border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:0; padding:0; z-index:9; transition:transform .18s ease; }',
+      '.topbar-row-tabs { width:100%; height:36px; display:flex; align-items:center; gap:6px; padding:4px 8px 2px 8px; flex-shrink:0; }',
+      '.topbar-row-nav { width:100%; height:38px; display:flex; align-items:center; gap:8px; padding:2px 10px 6px 10px; border-top:1px solid rgba(255,255,255,0.04); flex-shrink:0; }',
+      '.topbar.app-region-enabled .topbar-row-tabs { -webkit-app-region:drag; app-region:drag; }',
+      '.topbar.app-region-enabled .topbar-row-nav { -webkit-app-region:no-drag; app-region:no-drag; }',
       '.topbar.app-region-enabled .nav-group,.topbar.app-region-enabled .tabs,.topbar.app-region-enabled .tab,.topbar.app-region-enabled .tab *, .topbar.app-region-enabled .tab-add,.topbar.app-region-enabled button,.topbar.app-region-enabled button *, .topbar.app-region-enabled input,.topbar.app-region-enabled .omnibar,.topbar.app-region-enabled .omnibar *, .topbar.app-region-enabled .pick-cta,.topbar.app-region-enabled .dl-cta,.topbar.app-region-enabled .window-controls { -webkit-app-region:no-drag; app-region:no-drag; }',
       ':host(.nav-bg-enabled) .sidebar,:host(.nav-bg-enabled) .topbar { background-image:linear-gradient(rgba(9,10,16,var(--nav-bg-overlay-opacity,.42)),rgba(9,10,16,var(--nav-bg-overlay-opacity,.42))),var(--custom-bg-image); background-color:var(--bg-bar); background-size:var(--nav-bg-size,cover); background-repeat:var(--nav-bg-repeat,no-repeat); background-position:center; transition:background-size .22s ease,background-position .22s ease,transform .18s ease; }',
       ':host(.nav-video-enabled) .sidebar,:host(.nav-video-enabled) .topbar { background-image:none; background-color:rgba(9,10,16,var(--nav-bg-overlay-opacity,.42)); }',
-      '.nav-background-video { position:fixed; inset:0; z-index:0; width:100vw; height:100vh; pointer-events:none; clip-path:polygon(0 0,100% 0,100% 46px,54px 46px,54px 100%,0 100%); transition:opacity .16s ease,width .22s ease,height .22s ease; }',
+      '.nav-background-video { position:fixed; inset:0; z-index:0; width:100vw; height:100vh; pointer-events:none; clip-path:polygon(0 0,100% 0,100% 74px,54px 74px,54px 100%,0 100%); transition:opacity .16s ease,width .22s ease,height .22s ease; }',
       '.nav-background-video.mode-change { opacity:.72; }',
       '.nav-background-video.mode-fill,.nav-background-video.mode-tile,.nav-background-video.mode-span { object-fit:cover; }',
       '.nav-background-video.mode-fit { object-fit:contain; }',
@@ -662,14 +665,21 @@
         withApi(api => api.go_forward(state.active_tab_id));
       }
     }, [ICONS.fwd()]);
-    const topbarChildren = [
+    const tabsRowChildren = [
+      tabStrip,
+      el('button', { className: 'tab-add', title: 'Tab mới (Ctrl+T)', text: '+', onclick: () => { playSfx('click'); withApi(api => api.new_tab('vel://home')); } }),
+    ];
+    if (WINDOW_FRAMELESS) {
+      tabsRowChildren.unshift(el('span', { className: 'window-mark', title: 'VEL', text: 'V' }));
+      tabsRowChildren.push(windowDragSpacer, windowControls);
+    }
+    const topbarRowTabs = el('div', { className: 'topbar-row-tabs' }, tabsRowChildren);
+    const topbarRowNav = el('div', { className: 'topbar-row-nav' }, [
       el('div', { className: 'nav-group' }, [
         btnBack,
         btnFwd,
         el('button', { className: 'ico-btn', title: 'Tải lại', onclick: () => { playSfx('click'); window.location.reload(); } }, [ICONS.reload()])
       ]),
-      tabStrip,
-      el('button', { className: 'tab-add', title: 'Tab mới (Ctrl+T)', text: '+', onclick: () => { playSfx('click'); withApi(api => api.new_tab('vel://home')); } }),
       el('div', { className: 'omnibar' }, [el('span', { className: 'omni-dot' }), omniInput]),
       btnPickTop,
       el('button', {
@@ -684,12 +694,8 @@
           withApi(api => api.download_url(location.href));
         }
       }, [ICONS.dl(), el('span', { text: 'TẢI' })])
-    ];
-    if (WINDOW_FRAMELESS) {
-      topbarChildren.unshift(el('span', { className: 'window-mark', title: 'VEL', text: 'V' }));
-      topbarChildren.push(windowDragSpacer, windowControls);
-    }
-    const topbar = el('header', { className: 'topbar' }, topbarChildren);
+    ]);
+    const topbar = el('header', { className: 'topbar' }, [topbarRowTabs, topbarRowNav]);
     if (WINDOW_FRAMELESS && APP_REGION_ENABLED) {
       topbar.classList.add('app-region-enabled');
     }
