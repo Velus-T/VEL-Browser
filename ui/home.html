@@ -8,15 +8,19 @@
   :root {
     --accent: #fa1e4e;
     --accent2: #ff6086;
-    --glow: rgba(250, 30, 78, 0.45);
-    --aura1: rgba(250, 30, 78, 0.22);
-    --aura2: rgba(250, 30, 78, 0.14);
-    --accent-border: rgba(250, 30, 78, 0.55);
-    --bg: #07070c;
-    --panel: rgba(14, 15, 24, 0.88);
-    --line: rgba(255, 255, 255, 0.09);
-    --text: #f3f4f8;
-    --muted: #8b90a7;
+    --glow: rgba(250, 30, 78, 0.34);
+    --aura1: rgba(250, 30, 78, 0.16);
+    --aura2: rgba(250, 30, 78, 0.10);
+    --accent-border: rgba(250, 30, 78, 0.48);
+    --bg: #0A0B0E;
+    --panel: rgba(22, 25, 34, 0.88);
+    --surface-2: #1C202B;
+    --line: rgba(255, 255, 255, 0.06);
+    --line-strong: rgba(255, 255, 255, 0.12);
+    --text: #F1F5F9;
+    --text-2: #94A3B8;
+    --muted: #64748B;
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-user-select: none; user-select: none; }
@@ -29,17 +33,15 @@
     scrollbar-color: var(--accent) transparent;
     scrollbar-width: thin;
   }
-  html::-webkit-scrollbar, body::-webkit-scrollbar { width: 7px; height: 7px; }
+  html::-webkit-scrollbar, body::-webkit-scrollbar { width: 6px; height: 6px; }
   html::-webkit-scrollbar-track, body::-webkit-scrollbar-track,
   html::-webkit-scrollbar-corner, body::-webkit-scrollbar-corner { background: transparent; }
   html::-webkit-scrollbar-thumb, body::-webkit-scrollbar-thumb {
-    background: linear-gradient(180deg, var(--accent2), var(--accent));
-    border: 2px solid transparent;
+    background: rgba(255, 255, 255, 0.14);
     border-radius: 999px;
-    background-clip: padding-box;
     min-height: 30px;
   }
-  html::-webkit-scrollbar-thumb:hover, body::-webkit-scrollbar-thumb:hover { background: var(--accent2); }
+  html::-webkit-scrollbar-thumb:hover, body::-webkit-scrollbar-thumb:hover { background: var(--accent); }
 
   body {
     font-family: 'Bahnschrift', 'Segoe UI', sans-serif;
