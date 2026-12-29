@@ -827,6 +827,43 @@ class CustomizationTests(unittest.TestCase):
         self.assertNotIn("window.history.back()", chrome_js)
         self.assertNotIn("window.history.forward()", chrome_js)
 
+    def test_default_tabs_only_home_and_open_or_focus_site(self):
+        self.assertEqual(len(main.DEFAULT_TABS), 1)
+        self.assertEqual(main.DEFAULT_TABS[0]["id"], "home")
+        self.assertEqual(main.DEFAULT_TABS[0]["url"], "vel://home")
+
+        api = self.make_api()
+        with patch.object(api, "_schedule_load") as mock_load:
+            self.assertEqual(len(api._tabs), 1)
+            snap = api.open_or_focus_site(api._token, "https://www.tiktok.com")
+            self.assertEqual(len(snap["tabs"]), 2)
+            tiktok_tab_id = snap["active_tab_id"]
+
+            # Navigate to a subpage on TikTok, then go back to home tab.
+            api.navigate(api._token, "https://www.tiktok.com/@vel/video/123", tiktok_tab_id)
+            api.switch_tab(api._token, "home")
+
+            # Clicking TikTok again must focus the existing tab and keep the subpage.
+            mock_load.reset_mock()
+            snap2 = api.open_or_focus_site(api._token, "https://m.tiktok.com")
+            self.assertEqual(len(snap2["tabs"]), 2)
+            self.assertEqual(snap2["active_tab_id"], tiktok_tab_id)
+            mock_load.assert_called_once_with("https://www.tiktok.com/@vel/video/123")
+
+    def test_tab_bar_flex_css_and_sidebar_handlers(self):
+        chrome_js = Path(main.CHROME_JS_PATH).read_text(encoding="utf-8")
+        self.assertIn("flex:1 1 auto; min-width:0; overflow-x:auto;", chrome_js)
+        self.assertNotIn("max-width:360px;", chrome_js)
+        self.assertIn("flex:1 1 auto; min-width:90px; max-width:200px;", chrome_js)
+        self.assertNotIn("max-width:120px;", chrome_js)
+        self.assertIn(".tab-title { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }", chrome_js)
+        self.assertNotIn("max-width:76px;", chrome_js)
+        self.assertIn(".tab-x { flex-shrink:0;", chrome_js)
+        self.assertIn("api.open_or_focus_site('https://www.tiktok.com')", chrome_js)
+        self.assertIn("api.open_or_focus_site('https://www.instagram.com')", chrome_js)
+        self.assertIn("api.open_or_focus_site('https://x.com')", chrome_js)
+        self.assertIn("api.open_or_focus_site('https://www.youtube.com')", chrome_js)
+
 
 if __name__ == "__main__":
     unittest.main()

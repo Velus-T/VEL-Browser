@@ -124,9 +124,6 @@ CUSTOM_ASSET_TYPES = {
 
 DEFAULT_TABS = [
     {"id": "home", "title": "VEL DECK", "url": "vel://home", "pinned": True},
-    {"id": "tiktok", "title": "TikTok", "url": "https://www.tiktok.com", "pinned": False},
-    {"id": "instagram", "title": "Instagram", "url": "https://www.instagram.com", "pinned": False},
-    {"id": "x", "title": "X", "url": "https://x.com", "pinned": False},
 ]
 
 FEED_HOSTS = {
@@ -1791,6 +1788,54 @@ class VelAPI:
                     target_url = found["url"]
         if target_url:
             self._schedule_load(target_url)
+        return self._snapshot()
+
+    @staticmethod
+    def _strip_host_prefix(netloc: str) -> str:
+        host = (netloc or "").strip().lower()
+        for prefix in ("www.", "m.", "mobile."):
+            if host.startswith(prefix):
+                host = host[len(prefix):]
+        return host
+
+    def open_or_focus_site(self, token: str, raw_url: str):
+        if not self._authorized(token, "open_or_focus_site"):
+            return self._snapshot()
+        target = normalize_url(raw_url)
+        if not target:
+            return self._snapshot()
+        target_host = self._strip_host_prefix(urlparse(target).netloc)
+        load_target = None
+        with self._lock:
+            existing = None
+            if target_host:
+                for tab in self._tabs:
+                    tab_host = self._strip_host_prefix(urlparse(tab.get("url") or "").netloc)
+                    if tab_host == target_host:
+                        existing = tab
+                        break
+            if existing is not None:
+                self._active_tab_id = existing["id"]
+                history = existing.get("history") if isinstance(existing.get("history"), list) else []
+                index = existing.get("history_index", 0)
+                if history and 0 <= index < len(history):
+                    load_target = history[index]
+                else:
+                    load_target = existing["url"]
+            else:
+                new_id = f"t_{int(time.time() * 1000)}"
+                self._tabs.append({
+                    "id": new_id,
+                    "title": "VEL DECK" if target == "vel://home" else short_label_from_url(target),
+                    "url": target,
+                    "pinned": False,
+                    "history": [target],
+                    "history_index": 0,
+                })
+                self._active_tab_id = new_id
+                load_target = target
+        if load_target:
+            self._schedule_load(load_target)
         return self._snapshot()
 
     def new_tab(self, token: str, raw_url: str = "vel://home"):

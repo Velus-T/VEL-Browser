@@ -286,12 +286,12 @@
       '.window-control:hover { background:var(--surface); color:#fff; border-color:var(--border); }',
       '.window-control.close:hover { background:#e11d48; color:#fff; border-color:#e11d48; }',
       '.window-frame-border { position:fixed; inset:0; z-index:2147483647; border:1px solid var(--accent); box-shadow:inset 0 0 8px var(--soft); pointer-events:none; }',
-      '.tabs { display:flex; align-items:center; gap:4px; max-width:360px; overflow-x:auto; scrollbar-width:none; flex-shrink:1; }',
+      '.tabs { display:flex; align-items:center; gap:4px; flex:1 1 auto; min-width:0; overflow-x:auto; scrollbar-width:none; }',
       '.tabs::-webkit-scrollbar { display:none; }',
-      '.tab { display:flex; align-items:center; gap:6px; height:30px; padding:0 10px; max-width:120px; background:rgba(255,255,255,0.035); border:1px solid var(--line); color:var(--muted); font-size:11px; font-weight:700; cursor:pointer; flex-shrink:0; clip-path:polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px); }',
+      '.tab { display:flex; align-items:center; gap:6px; height:30px; padding:0 10px; flex:1 1 auto; min-width:90px; max-width:200px; background:rgba(255,255,255,0.035); border:1px solid var(--line); color:var(--muted); font-size:11px; font-weight:700; cursor:pointer; clip-path:polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px); }',
       '.tab:hover { color:#fff; border-color:rgba(255,255,255,0.25); }',
       '.tab.active { background:var(--surface); color:#fff; border-color:var(--accent); box-shadow:inset 0 -2px 0 var(--accent),0 0 10px var(--soft); }',
-      '.tab-title { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:76px; }',
+      '.tab-title { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
       '.tab-x { flex-shrink:0; font-size:14px; color:#8b90a7; line-height:1; padding:0 2px; }',
       '.tab-x:hover { color:var(--accent); }',
       '.tab-add { width:26px; height:26px; border:1px dashed rgba(255,255,255,0.25); background:transparent; color:var(--muted); cursor:pointer; border-radius:5px; font-size:16px; display:flex; align-items:center; justify-content:center; flex-shrink:0; }',
@@ -565,10 +565,10 @@
     }
 
     const btnHome = el('button', { className: 'side-btn', title: 'Trang chủ VEL Deck', onclick: () => go('vel://home') }, [ICONS.home()]);
-    const btnTikTok = el('button', { className: 'side-btn', title: 'TikTok', onclick: () => go('https://www.tiktok.com') }, [ICONS.tiktok()]);
-    const btnInsta = el('button', { className: 'side-btn', title: 'Instagram', onclick: () => go('https://www.instagram.com') }, [ICONS.insta()]);
-    const btnX = el('button', { className: 'side-btn', title: 'X / Twitter', onclick: () => go('https://x.com') }, [ICONS.x()]);
-    const btnYt = el('button', { className: 'side-btn', title: 'YouTube', onclick: () => go('https://www.youtube.com') }, [ICONS.yt()]);
+    const btnTikTok = el('button', { className: 'side-btn', title: 'TikTok', onclick: () => { playSfx('click'); withApi(api => api.open_or_focus_site('https://www.tiktok.com')); } }, [ICONS.tiktok()]);
+    const btnInsta = el('button', { className: 'side-btn', title: 'Instagram', onclick: () => { playSfx('click'); withApi(api => api.open_or_focus_site('https://www.instagram.com')); } }, [ICONS.insta()]);
+    const btnX = el('button', { className: 'side-btn', title: 'X / Twitter', onclick: () => { playSfx('click'); withApi(api => api.open_or_focus_site('https://x.com')); } }, [ICONS.x()]);
+    const btnYt = el('button', { className: 'side-btn', title: 'YouTube', onclick: () => { playSfx('click'); withApi(api => api.open_or_focus_site('https://www.youtube.com')); } }, [ICONS.yt()]);
     const btnFocus = el('button', { className: 'side-btn', title: 'Focus Mode (F11)', onclick: () => patchConfig({ focus_mode: !state.config.focus_mode }) }, [ICONS.focus()]);
     const dlBadge = el('span', { className: 'badge', text: '0' });
     const btnDlSide = el('button', { className: 'side-btn', title: 'Quản lý Downloads (Ctrl+J)', onclick: () => toggleDrawer('downloads') }, [ICONS.dl(), dlBadge]);
