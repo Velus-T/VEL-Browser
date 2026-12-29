@@ -1073,7 +1073,7 @@ class VelAPI:
             except Exception as e:
                 print(f"[VEL LOAD ERROR] {real}: {e}")
 
-        threading.Timer(0.01, _do_load).start()
+        threading.Timer(0.06, _do_load).start()
 
     def _snapshot(self):
         with self._system_stats_lock:
@@ -1852,7 +1852,10 @@ class VelAPI:
                 "history_index": 0,
             })
             self._active_tab_id = new_id
-        self._schedule_load(target)
+        already_on_home = target == "vel://home" and self._is_home_origin()
+        self._broadcast_state(force=True)
+        if not already_on_home:
+            self._schedule_load(target)
         return self._snapshot()
 
     def close_tab(self, token: str, tab_id: str):
