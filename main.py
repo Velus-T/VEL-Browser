@@ -1145,7 +1145,6 @@ class VelAPI:
         "set_background_fit_mode",
         "save_custom_theme",
         "delete_custom_theme",
-        "get_custom_asset",
     })
 
     def _is_home_origin(self) -> bool:

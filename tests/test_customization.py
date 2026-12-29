@@ -710,7 +710,6 @@ class CustomizationTests(unittest.TestCase):
             "set_background_fit_mode",
             "save_custom_theme",
             "delete_custom_theme",
-            "get_custom_asset",
         )
         # When window reports an external origin, every sensitive action must be denied with toast.
         api._window.get_current_url = Mock(return_value="https://www.tiktok.com/@vel")
@@ -730,9 +729,9 @@ class CustomizationTests(unittest.TestCase):
         api._window.get_current_url = Mock(return_value="vel://home")
         self.assertTrue(api._authorized(api._token, "update_config"))
 
-        # Navigation/media actions remain allowed off home.
+        # Navigation/media and read-only shared UI asset actions remain allowed off home.
         api._window.get_current_url = Mock(return_value="https://www.tiktok.com/@vel")
-        for action in ("navigate", "new_tab", "close_tab", "switch_tab", "download_url", "scan_post_media", "sync_tab_url"):
+        for action in ("navigate", "new_tab", "close_tab", "switch_tab", "download_url", "scan_post_media", "sync_tab_url", "get_custom_asset"):
             self.assertTrue(api._authorized(api._token, action), f"{action} should remain allowed off home")
 
     def test_chrome_uses_closed_shadow_dom(self):
