@@ -2,7 +2,7 @@
   const API_TOKEN = '__VEL_AUTH_TOKEN__';
   const WINDOW_FRAMELESS = __VEL_FRAMELESS__;
   const APP_REGION_ENABLED = __VEL_APP_REGION_ENABLED__;
-  if (window.__VEL_CHROME_MOUNTED) return;
+  if (window.__VEL_CHROME_MOUNTED && document.getElementById('vel-chrome-host')) return;
   window.__VEL_CHROME_MOUNTED = true;
 
   function reportError(err) {
@@ -288,7 +288,9 @@
       '.window-frame-border { position:fixed; inset:0; z-index:2147483647; border:1px solid var(--accent); box-shadow:inset 0 0 8px var(--soft); pointer-events:none; }',
       '.tabs { display:flex; align-items:center; gap:4px; flex:1 1 auto; min-width:0; overflow-x:auto; scrollbar-width:none; }',
       '.tabs::-webkit-scrollbar { display:none; }',
-      '.tab { display:flex; align-items:center; gap:6px; height:30px; padding:0 10px; flex:1 1 auto; min-width:90px; max-width:200px; background:rgba(255,255,255,0.035); border:1px solid var(--line); color:var(--muted); font-size:11px; font-weight:700; cursor:pointer; clip-path:polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px); }',
+      '@keyframes velTabIn { from { opacity:0; transform:translateY(-4px) scale(0.96); } to { opacity:1; transform:translateY(0) scale(1); } }',
+      '.tab { display:flex; align-items:center; gap:6px; height:30px; padding:0 10px; flex:1 1 auto; min-width:90px; max-width:200px; background:rgba(255,255,255,0.035); border:1px solid var(--line); color:var(--muted); font-size:11px; font-weight:700; cursor:pointer; clip-path:polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px); transition:flex-grow 0.16s ease, opacity 0.14s ease, transform 0.14s ease, background 0.14s ease, border-color 0.14s ease, color 0.14s ease; animation:velTabIn 0.16s ease-out; }',
+      '.tab.closing { opacity:0; transform:scale(0.92); pointer-events:none; }',
       '.tab:hover { color:#fff; border-color:rgba(255,255,255,0.25); }',
       '.tab.active { background:var(--surface); color:#fff; border-color:var(--accent); box-shadow:inset 0 -2px 0 var(--accent),0 0 10px var(--soft); }',
       '.tab-title { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
@@ -1868,7 +1870,13 @@
             onclick: e => {
               e.stopPropagation();
               playSfx('click');
-              withApi(api => api.close_tab(tab.id));
+              const tabNode = e.currentTarget && e.currentTarget.closest('.tab');
+              if (tabNode && !tabNode.classList.contains('closing')) {
+                tabNode.classList.add('closing');
+                setTimeout(() => withApi(api => api.close_tab(tab.id)), 110);
+              } else {
+                withApi(api => api.close_tab(tab.id));
+              }
             }
           }));
         }

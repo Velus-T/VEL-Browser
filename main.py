@@ -2975,6 +2975,11 @@ def inject_chrome(window, token: str, frameless: bool):
     timer.daemon = True
     timer.start()
 
+    # Fallback retry for SPAs (TikTok/X) that replace DOM or redirect right after loaded.
+    retry_timer = threading.Timer(0.8, _inject)
+    retry_timer.daemon = True
+    retry_timer.start()
+
 
 if __name__ == "__main__":
     print("=" * 48)
