@@ -695,6 +695,52 @@ class CustomizationTests(unittest.TestCase):
                 b'<svg xmlns="http://www.w3.org/2000/svg">&xxe;</svg>'
             )
 
+    def test_sensitive_actions_require_home_origin(self):
+        api = self.make_api()
+        sensitive_actions = (
+            "open_file",
+            "open_folder",
+            "clear_history",
+            "update_config",
+            "set_custom_logo",
+            "reset_logo",
+            "set_background_image",
+            "set_background_video",
+            "reset_background",
+            "set_background_fit_mode",
+            "save_custom_theme",
+            "delete_custom_theme",
+            "get_custom_asset",
+        )
+        # When window reports an external origin, every sensitive action must be denied with toast.
+        api._window.get_current_url = Mock(return_value="https://www.tiktok.com/@vel")
+        with patch.object(api, "_toast") as mock_toast:
+            for action in sensitive_actions:
+                self.assertFalse(api._authorized(api._token, action), f"{action} should be denied off home")
+            self.assertEqual(mock_toast.call_count, len(sensitive_actions))
+            mock_toast.assert_called_with("Chức năng này chỉ dùng được tại trang chủ VEL DECK", "warning")
+
+        # When window reports HOME_URI or vel://home, sensitive actions are allowed.
+        api._window.get_current_url = Mock(return_value=main.HOME_URI)
+        with patch.object(api, "_toast") as mock_toast:
+            for action in sensitive_actions:
+                self.assertTrue(api._authorized(api._token, action), f"{action} should be allowed at HOME_URI")
+            mock_toast.assert_not_called()
+
+        api._window.get_current_url = Mock(return_value="vel://home")
+        self.assertTrue(api._authorized(api._token, "update_config"))
+
+        # Navigation/media actions remain allowed off home.
+        api._window.get_current_url = Mock(return_value="https://www.tiktok.com/@vel")
+        for action in ("navigate", "new_tab", "close_tab", "switch_tab", "download_url", "scan_post_media", "sync_tab_url"):
+            self.assertTrue(api._authorized(api._token, action), f"{action} should remain allowed off home")
+
+    def test_chrome_uses_closed_shadow_dom(self):
+        chrome_js = Path(main.CHROME_JS_PATH).read_text(encoding="utf-8")
+        self.assertIn("attachShadow({ mode: 'closed' })", chrome_js)
+        self.assertNotIn("attachShadow({ mode: 'open' })", chrome_js)
+        self.assertNotIn(".shadowRoot", chrome_js)
+
 
 if __name__ == "__main__":
     unittest.main()

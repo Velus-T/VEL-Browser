@@ -243,7 +243,7 @@
     const host = document.createElement('div');
     host.id = 'vel-chrome-host';
     host.style.cssText = 'all: initial; position: fixed; top: 0; left: 0; width: 0; height: 0; z-index: 2147483647; pointer-events: none;';
-    const shadow = host.attachShadow({ mode: 'open' });
+    const shadow = host.attachShadow({ mode: 'closed' });
     (document.documentElement || document.body).appendChild(host);
 
     const style = document.createElement('style');

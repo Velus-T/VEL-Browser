@@ -1126,15 +1126,57 @@ class VelAPI:
         return display_name
 
     # ---- Public JS API ----
+    _HOME_ONLY_ACTIONS = frozenset({
+        "open_file",
+        "open_folder",
+        "clear_history",
+        "update_config",
+        "set_custom_logo",
+        "reset_logo",
+        "set_background_image",
+        "set_background_video",
+        "reset_background",
+        "set_background_fit_mode",
+        "save_custom_theme",
+        "delete_custom_theme",
+        "get_custom_asset",
+    })
+
+    def _is_home_origin(self) -> bool:
+        window = getattr(self, "_window", None)
+        if window is not None and hasattr(window, "get_current_url"):
+            try:
+                current_url = str(window.get_current_url() or "").strip()
+            except Exception as e:
+                print(f"[VEL SECURITY WARNING] Không thể kiểm tra URL hiện tại: {e}")
+                return False
+            if current_url:
+                base_url = current_url.split("#", 1)[0].split("?", 1)[0]
+                return base_url == "vel://home" or base_url == HOME_URI
+            return False
+        with self._lock:
+            active_tab = next(
+                (t for t in self._tabs if t.get("id") == self._active_tab_id),
+                None,
+            )
+            tab_url = str((active_tab or {}).get("url") or "").strip()
+        return tab_url == "vel://home" or tab_url == HOME_URI
+
     def _authorized(self, token: str, action: str) -> bool:
+        token_ok = False
         if isinstance(token, str):
             try:
-                if hmac.compare_digest(token, self._token):
-                    return True
+                token_ok = hmac.compare_digest(token, self._token)
             except TypeError:
-                pass
-        print(f"[VEL SECURITY WARNING] Từ chối lời gọi {action}: token không hợp lệ")
-        return False
+                token_ok = False
+        if not token_ok:
+            print(f"[VEL SECURITY WARNING] Từ chối lời gọi {action}: token không hợp lệ")
+            return False
+        if action in self._HOME_ONLY_ACTIONS and not self._is_home_origin():
+            print(f"[VEL SECURITY WARNING] Từ chối lời gọi {action}: chỉ cho phép tại trang chủ VEL DECK")
+            self._toast("Chức năng này chỉ dùng được tại trang chủ VEL DECK", "warning")
+            return False
+        return True
 
     def _download_path(self, path: str = None):
         root = DOWNLOAD_DIR.resolve()
